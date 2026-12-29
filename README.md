@@ -102,7 +102,8 @@ magpie provider test pascal-web
 | `include_thinking` | `true` | 流式输出模型思考过程（Anthropic `thinking` 块） |
 | `intercept_housekeeping` | `true` | 本地响应分类器、标题生成与输入框预测请求 |
 | `auto_recover_busy` | `true` | 遇到 `AI_BUSY` 时自动停止项目上卡住的残留对话并重试 |
-| `strict_model_routing` | `true` | 防止 Pascal Stage-1 路由降级到 `gpt-6-luna`，确保使用所选模型 |
+| `tool_bridge` | `true` | 为带工具的客户端首轮末尾附带可选本地工具目录（关闭后 100% 纯原样直发，等同网页版） |
+| `strict_model_routing` | `true` | 检测到 Stage-1 路由降级到 `conversation/route` 时自动以网页版干净原话在新线程重试 |
 | `show_all_models` | `false` | 显示全部 25 个 Pascal 网页端模型 |
 
 ### 高级选项 / 环境变量

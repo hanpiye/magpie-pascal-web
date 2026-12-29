@@ -133,6 +133,7 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       env.PASCAL_WEB_STRICT_MODEL_ROUTING,
       true,
     ),
+    toolBridge: parseBoolOption(opts.toolBridge, env.PASCAL_WEB_TOOL_BRIDGE, true),
     privateThreads: parseBoolOption(opts.privateThreads, env.PASCAL_WEB_PRIVATE_THREADS, false),
     newThreadPerSession: parseBoolOption(opts.newThreadPerSession, env.PASCAL_WEB_NEW_THREAD_PER_SESSION, true),
     includeThinking: parseBoolOption(opts.includeThinking, env.PASCAL_WEB_INCLUDE_THINKING, true),
@@ -167,6 +168,7 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       projectPerConversation: readSwitch("project_per_conversation", defaults.projectPerConversation),
       projectNamePrefix: defaults.projectNamePrefix,
       strictModelRouting: readSwitch("strict_model_routing", defaults.strictModelRouting),
+      toolBridge: readSwitch("tool_bridge", defaults.toolBridge),
       privateThreads: readSwitch("private_threads", defaults.privateThreads),
       newThreadPerSession: readSwitch("new_thread_per_session", defaults.newThreadPerSession),
       includeThinking: readSwitch("include_thinking", defaults.includeThinking),
@@ -324,6 +326,17 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
           labels: { zh: "自动解除卡住的 AI_BUSY 占用锁" },
           descriptions: {
             zh: "遇到 AI_BUSY 时自动检测并停止项目上残留的未完成对话，然后自动重试。",
+          },
+        },
+        {
+          key: "tool_bridge",
+          label: "Enable local CLI tool bridge",
+          description:
+            "Append an optional local tool catalog on turn 1 when clients (Codex / Claude Code) attach tools. Disable to send 100% raw prompts identical to the Pascal Web UI.",
+          default: defaults.toolBridge,
+          labels: { zh: "启用本地工具调用桥接（关闭则纯原样直发）" },
+          descriptions: {
+            zh: "在 Codex / Claude Code 等带工具的客户端首轮末尾附带可选本地工具目录；关闭后完全等同于在网页版直接输入原话。",
           },
         },
         {

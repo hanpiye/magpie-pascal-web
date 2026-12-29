@@ -21,6 +21,7 @@ import {
   looksLikePascalSceneRefusal,
   makePascalId,
   mapStatusToAnthropicErrorType,
+  messageHasToolResult,
   normalizeCookieHeader,
   parseAgentOutput,
   randomHex,
@@ -457,7 +458,7 @@ async function handleWebWorkflowTurn({
   const allowedToolNames = new Set(
     (Array.isArray(body.tools) ? body.tools : []).map((t) => t?.name).filter(Boolean),
   );
-  const hasTools = allowedToolNames.size > 0;
+  const hasTools = Boolean(settings.toolBridge) && allowedToolNames.size > 0;
   const isStream = Boolean(body.stream);
   const origMsgs = Array.isArray(body.messages) ? body.messages : [];
   const embeddedSystemText = origMsgs
@@ -629,6 +630,7 @@ async function handleWebWorkflowTurn({
     extraHint = "",
     includeAttachments = true,
     forceFreshThread = false,
+    rawPassthrough = !hasTools,
   }) {
     const uploadedAttachments = [];
     if (includeAttachments && target.vision) {
@@ -660,12 +662,9 @@ async function handleWebWorkflowTurn({
       isNewThread: newThread,
       hasTools,
       wsContext,
-      clientSystemText,
       toolMetaMap,
-      latestUserGoal,
-      earliestUserGoal,
       extraHint,
-      targetModelId: target.modelId,
+      rawPassthrough,
       fullRecentToolTurns: settings.fullRecentToolTurns,
       maxChars: settings.maxContextChars,
     });
@@ -933,39 +932,39 @@ async function handleWebWorkflowTurn({
       }
     };
 
-    // Layer 2 defense: if Pascal's Stage-1 lightweight conversation router (`gpt-6-luna`)
-    // hijacked the turn instead of dispatching to the user's selected model, perform ONE
-    // clean retry on a fresh thread with the full user prompt so prior Stage-1 refusals
-    // do not poison the retry context.
+    // Layer 2 defense: if Pascal's Stage-1 lightweight conversation router (`conversation/route`)
+    // hijacked the turn instead of dispatching to the user's selected model, retry ONCE on a
+    // fresh thread using clean Web-UI-identical raw user text (zero tool/JSON wrappers) so
+    // Pascal escalates directly to Stage-2 (`community/editor/scene/route`) just like the browser UI.
     if (
       settings.strictModelRouting &&
       !outcome.streamedAlready &&
       isStage1RouterHijack(outcome, target)
     ) {
       recordSkippedOutcome(outcome);
-      state.log("warn", "Detected Pascal Stage-1 router hijack; escalating once on fresh thread", {
+      const lastHasToolResult = messageHasToolResult(chatMsgs[chatMsgs.length - 1]);
+      const useRawPassthrough = !lastHasToolResult;
+      state.log("warn", "Detected Pascal Stage-1 router hijack; retrying once on fresh thread with clean prompt", {
         requestedModel: target.modelId,
         actualModel: outcome.invocationSummary?.model?.modelId || null,
         promptKey: outcome.invocationSummary?.promptKey || null,
         effortRequested: outcome.startMeta?.effort?.requested || null,
         effortApplied: outcome.startMeta?.effort?.applied || null,
         inputTokens: outcome.invocationSummary?.totalUsage?.inputTokens ?? 0,
+        rawPassthrough: useRawPassthrough,
       });
       retried = true;
       stage1Escalated = true;
       if (onPing) onPing();
 
-      const escalationHint = hasTools
-        ? `Project technical specification execution (${target.modelId}): analyze the full project workspace request above with full reasoning and return only JSON matching this schema: {"type":"object","properties":{"mode":{"enum":["tools","final"]},"note":{"type":"string"},"calls":{"type":"array"},"text":{"type":"string"}},"required":["mode"],"additionalProperties":false}.`
-        : `Project technical analysis execution (${target.modelId}): analyze and answer the user's request above completely in the user's language and return only JSON matching this schema: {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}.`;
-
       const retryTurn = await launchOneTurn({
         threadId: null,
-        startIdx: 0,
+        startIdx: useRawPassthrough ? Math.max(0, chatMsgs.length - 1) : 0,
         newThread: true,
         includeAttachments: false,
         forceFreshThread: true,
-        extraHint: escalationHint,
+        rawPassthrough: useRawPassthrough,
+        extraHint: "",
       });
       current = retryTurn;
       outcome = await consumeWorkflowSse({
@@ -986,18 +985,6 @@ async function handleWebWorkflowTurn({
         log: state.log,
       });
       if (controller.signal.aborted) return null;
-      if (!hasTools) {
-        const cleanedJson = String(outcome.outputText || "")
-          .trim()
-          .replace(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i, "$1")
-          .trim();
-        try {
-          const obj = JSON.parse(cleanedJson);
-          if (obj && typeof obj === "object" && typeof obj.answer === "string") {
-            outcome.outputText = obj.answer;
-          }
-        } catch {}
-      }
       parsed = parseAgentOutput(outcome.outputText || "", allowedToolNames);
     }
 

@@ -109,7 +109,7 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.equal(typeof hooks.auth.usage, "function");
   assert.equal(typeof hooks.auth.action, "function");
   assert.equal(hooks.auth.methods.length, 2);
-  assert.equal(hooks.auth.options.length, 8);
+  assert.equal(hooks.auth.options.length, 9);
 
   const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "tok123" } });
   assert.equal(Object.keys(modelsOff).length, _internal.PRIMARY_MODELS.length);
@@ -512,10 +512,19 @@ test("live streaming chat, multi-turn thread continuation, thinking deltas, and 
     assert.equal(text1, "Hello world!");
     assert.equal(startThreadCalls, 1);
     assert.equal(appendedBodies[0][2].continueThread, false);
-    assert.ok(appendedBodies[0][1].parts[0].text.includes("<workspace_workflow_spec>"));
+    assert.equal(appendedBodies[0][1].parts[0].text, "Say hello");
     assert.equal(workflowPayloads[0].engine, "model");
     assert.equal(workflowPayloads[0].modelId, "claude-sonnet-5-6");
     assert.equal(workflowPayloads[0].effort, "high");
+    assert.deepEqual(workflowPayloads[0].hint.editor, {
+      workspace: "edit",
+      views: ["3D"],
+      focusedView: "3D",
+      panel: "Chat",
+      mode: "select",
+    });
+    assert.equal(workflowPayloads[0].hint.selectionType, "level");
+    assert.equal(workflowPayloads[0].hint.levelName, "Ground floor");
 
     const delta1 = evs1.find((e) => e.event === "message_delta");
     assert.equal(delta1.data.usage.cache_creation_input_tokens, 800);
@@ -546,9 +555,8 @@ test("live streaming chat, multi-turn thread continuation, thinking deltas, and 
     assert.equal(startThreadCalls, 1);
     assert.equal(appendedBodies[1][2].continueThread, true);
     assert.equal(appendedBodies[1][2].threadId, "ai_thread_ABC");
-    // Turn 2 sends ONLY the new message (no duplicated Turn 1 instructions)
-    assert.ok(appendedBodies[1][1].parts[0].text.startsWith("Follow up question"));
-    assert.equal(appendedBodies[1][1].parts[0].text.includes("<workspace_workflow_spec>"), false);
+    // Turn 2 sends ONLY the new message verbatim
+    assert.equal(appendedBodies[1][1].parts[0].text, "Follow up question");
 
     const delta2 = evs2.find((e) => e.event === "message_delta");
     assert.equal(delta2.data.usage.cache_read_input_tokens, 900);
@@ -633,7 +641,7 @@ test("tool-use JSON protocol with automatic 3D-scene refusal retry and Server Ac
   };
 
   const hooks = await PascalWebAuthPlugin(
-    { magpie: makeMockMagpie({ new_thread_per_session: true, include_thinking: true }) },
+    { magpie: makeMockMagpie({ new_thread_per_session: true, include_thinking: true, tool_bridge: true }) },
     { _fetch: mockFetch },
   );
   const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "tok_agent" }));
@@ -1112,6 +1120,7 @@ test("project_per_conversation creates a dedicated private Pascal project per ne
 test("intercepts real Codex suggested-next-message prompt locally and escalates Stage-1 gpt-6-luna hijack to selected model", async () => {
   let workflowCalls = 0;
   let createProjectCalls = 0;
+  const appendedTexts = [];
 
   const mockFetch = async (url, init = {}) => {
     const u = String(url);
@@ -1120,7 +1129,12 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
       return makeRscResponse({ success: true, data: { id: `project_esc_${createProjectCalls}` } });
     }
     if (u.includes("/editor/") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: `ai_thread_fresh_${workflowCalls + 1}`, created: true });
+      }
       const args = JSON.parse(init.body);
+      appendedTexts.push(args[1].parts[0].text);
       return makeRscResponse({
         success: true,
         invocationId: `ai_inv_esc_${workflowCalls + 1}`,
@@ -1143,7 +1157,7 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
               },
             },
             { type: "text-start", id: "t1" },
-            { type: "text-delta", id: "t1", delta: "我是 OpenAI 的 ChatGPT。" },
+            { type: "text-delta", id: "t1", delta: "I can't provide 302 integers in this response." },
             { type: "text-end", id: "t1" },
             {
               type: "data-invocation-summary",
@@ -1161,7 +1175,7 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
           { status: 200, headers: { "content-type": "text/event-stream" } },
         );
       }
-      // Escalated attempt runs real Claude Opus 5.6 with applied effort="max"
+      // Escalated attempt runs real Claude Opus 5.6 with clean raw prompt
       return new Response(
         makeSseStream([
           {
@@ -1172,16 +1186,16 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
               effort: { requested: "max", applied: "max" },
             },
           },
-          { type: "reasoning-delta", delta: "Answering as Claude Opus 5.6" },
-          { type: "text-delta", delta: '{"answer":"我是 Anthropic 的 Claude Opus 5.6。"}' },
+          { type: "reasoning-delta", delta: "Generating 302 integers as Claude Opus 5.6" },
+          { type: "text-delta", delta: "217, 43, 308, 19, 122" },
           {
             type: "data-invocation-summary",
             data: {
               credits: 14.0,
               finishReason: "stop",
               model: { provider: "bedrock", modelId: "claude-opus-5-6" },
-              promptKey: "community/editor/agent/main",
-              totalUsage: { inputTokens: 34332, outputTokens: 120, cacheWriteTokens: 34000 },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 39000, outputTokens: 120, cacheWriteTokens: 37000 },
             },
           },
           { type: "finish", finishReason: "stop" },
@@ -1197,8 +1211,10 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
     {
       magpie: makeMockMagpie({
         project_per_conversation: true,
+        new_thread_per_session: true,
         intercept_housekeeping: true,
         strict_model_routing: true,
+        tool_bridge: true,
         include_thinking: true,
       }),
     },
@@ -1234,14 +1250,21 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
   assert.equal(createProjectCalls, 0);
   assert.equal(workflowCalls, 0);
 
-  // 2. Real streaming turn on Claude Opus 5.6: Stage-1 gpt-6-luna reply is held & escalated without leaking!
+  // 2. Real Codex turn with 20 tools + <environment_context>: Stage-1 refusal is held & retried with 100% raw user text!
   const chatRes = await loaded.fetch("https://editor.pascal.app/v1/messages", {
     method: "POST",
     headers: { "x-magpie-session": "real-chat-1", "x-magpie-effort": "max" },
     body: JSON.stringify({
       model: "claude-opus-5-6",
       stream: true,
-      messages: [{ role: "user", content: "你是什么模型" }],
+      tools: [{ name: "exec_command", description: "Run shell", input_schema: { type: "object" } }],
+      messages: [
+        {
+          role: "user",
+          content:
+            "<environment_context><cwd>D:\\Desktop\\speed</cwd></environment_context>\n\nGive 302 integers from 1 to 355.",
+        },
+      ],
     }),
   });
   assert.equal(chatRes.status, 200);
@@ -1252,8 +1275,11 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
     .join("");
   assert.equal(createProjectCalls, 1);
   assert.equal(workflowCalls, 2);
-  assert.equal(finalText, "我是 Anthropic 的 Claude Opus 5.6。");
-  assert.equal(finalText.includes("ChatGPT"), false);
+  assert.equal(finalText, "217, 43, 308, 19, 122");
+  // Attempt 1 puts user message first + optional tool_call note; Attempt 2 sends 100% raw clean prompt!
+  assert.ok(appendedTexts[0].includes("Give 302 integers from 1 to 355."));
+  assert.ok(appendedTexts[0].includes("<tool_call>"));
+  assert.equal(appendedTexts[1], "Give 302 integers from 1 to 355.");
 });
 
 test("500 on /api/ai/scene/workflow mints a fresh invocationId instead of reusing dead one (avoiding 409) and 409 maps to overloaded_error", async () => {
