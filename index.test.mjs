@@ -109,7 +109,7 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.equal(typeof hooks.auth.usage, "function");
   assert.equal(typeof hooks.auth.action, "function");
   assert.equal(hooks.auth.methods.length, 2);
-  assert.equal(hooks.auth.options.length, 7);
+  assert.equal(hooks.auth.options.length, 8);
 
   const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "tok123" } });
   assert.equal(Object.keys(modelsOff).length, _internal.PRIMARY_MODELS.length);
@@ -512,7 +512,7 @@ test("live streaming chat, multi-turn thread continuation, thinking deltas, and 
     assert.equal(text1, "Hello world!");
     assert.equal(startThreadCalls, 1);
     assert.equal(appendedBodies[0][2].continueThread, false);
-    assert.ok(appendedBodies[0][1].parts[0].text.includes("<client_instructions>"));
+    assert.ok(appendedBodies[0][1].parts[0].text.includes("<workspace_workflow_spec>"));
     assert.equal(workflowPayloads[0].engine, "model");
     assert.equal(workflowPayloads[0].modelId, "claude-sonnet-5-6");
     assert.equal(workflowPayloads[0].effort, "high");
@@ -547,7 +547,8 @@ test("live streaming chat, multi-turn thread continuation, thinking deltas, and 
     assert.equal(appendedBodies[1][2].continueThread, true);
     assert.equal(appendedBodies[1][2].threadId, "ai_thread_ABC");
     // Turn 2 sends ONLY the new message (no duplicated Turn 1 instructions)
-    assert.equal(appendedBodies[1][1].parts[0].text, "Follow up question");
+    assert.ok(appendedBodies[1][1].parts[0].text.startsWith("Follow up question"));
+    assert.equal(appendedBodies[1][1].parts[0].text.includes("<workspace_workflow_spec>"), false);
 
     const delta2 = evs2.find((e) => e.event === "message_delta");
     assert.equal(delta2.data.usage.cache_read_input_tokens, 900);
@@ -1059,7 +1060,7 @@ test("project_per_conversation creates a dedicated private Pascal project per ne
     assert.equal((await a1.json()).content[0].text, "Reply from project_conv_1");
     assert.equal(staleCreateHit, true);
     assert.equal(createdProjects.length, 1);
-    assert.equal(createdProjects[0].name, "chat:my-repo · Fix auth token refresh");
+    assert.match(createdProjects[0].name, /^\d{4}-\d{2}-\d{2}-\d{6}-[a-z0-9]{6}$/);
     // Brand-new project skips redundant startNewProjectAiThread
     assert.equal(startThreadCalledFor.length, 0);
 
@@ -1082,7 +1083,7 @@ test("project_per_conversation creates a dedicated private Pascal project per ne
     assert.equal(createdProjects.length, 1);
     assert.equal(appendCalledFor[1].pid, "project_conv_1");
     assert.equal(appendCalledFor[1].opts.continueThread, true);
-    assert.equal(appendCalledFor[1].text, "Now add unit tests");
+    assert.ok(appendCalledFor[1].text.startsWith("Now add unit tests"));
 
     // 3. Conversation B (new session) -> creates project_conv_2
     const b1 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
@@ -1097,7 +1098,8 @@ test("project_per_conversation creates a dedicated private Pascal project per ne
     assert.equal(b1.status, 200);
     assert.equal((await b1.json()).content[0].text, "Reply from project_conv_2");
     assert.equal(createdProjects.length, 2);
-    assert.equal(createdProjects[1].name, "chat:Explain React Flight");
+    assert.match(createdProjects[1].name, /^\d{4}-\d{2}-\d{2}-\d{6}-[a-z0-9]{6}$/);
+    assert.notEqual(createdProjects[0].name, createdProjects[1].name);
 
     // 4. Verify sessionProjects persisted to ledger file
     const persisted = JSON.parse(readFileSync(join(dir, "pascal-web-ledger.json"), "utf8"));
@@ -1105,4 +1107,151 @@ test("project_per_conversation creates a dedicated private Pascal project per ne
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("intercepts real Codex suggested-next-message prompt locally and escalates Stage-1 gpt-6-luna hijack to selected model", async () => {
+  let workflowCalls = 0;
+  let createProjectCalls = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/projects") && init.method === "POST") {
+      createProjectCalls += 1;
+      return makeRscResponse({ success: true, data: { id: `project_esc_${createProjectCalls}` } });
+    }
+    if (u.includes("/editor/") && init.method === "POST") {
+      const args = JSON.parse(init.body);
+      return makeRscResponse({
+        success: true,
+        invocationId: `ai_inv_esc_${workflowCalls + 1}`,
+        threadId: args[2]?.threadId || "ai_thread_esc",
+        isPrivate: false,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      workflowCalls += 1;
+      if (workflowCalls === 1) {
+        // Simulated Pascal Stage-1 router hijack to gpt-6-luna (no applied effort, <18K tokens)
+        return new Response(
+          makeSseStream([
+            {
+              type: "start",
+              messageId: "ai_resp_stage1",
+              messageMetadata: {
+                architect: { engine: "model", modelId: "claude-opus-5-6" },
+                effort: { requested: "max", applied: null },
+              },
+            },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "我是 OpenAI 的 ChatGPT。" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 0.01135,
+                finishReason: "stop",
+                model: { provider: "azure", modelId: "gpt-6-luna" },
+                promptKey: "community/editor/conversation/route",
+                totalUsage: { inputTokens: 1712, outputTokens: 26, cacheWriteTokens: 1712 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      // Escalated attempt runs real Claude Opus 5.6 with applied effort="max"
+      return new Response(
+        makeSseStream([
+          {
+            type: "start",
+            messageId: "ai_resp_stage2",
+            messageMetadata: {
+              architect: { engine: "model", modelId: "claude-opus-5-6" },
+              effort: { requested: "max", applied: "max" },
+            },
+          },
+          { type: "reasoning-delta", delta: "Answering as Claude Opus 5.6" },
+          { type: "text-delta", delta: '{"answer":"我是 Anthropic 的 Claude Opus 5.6。"}' },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 14.0,
+              finishReason: "stop",
+              model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+              promptKey: "community/editor/agent/main",
+              totalUsage: { inputTokens: 34332, outputTokens: 120, cacheWriteTokens: 34000 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooks = await PascalWebAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        project_per_conversation: true,
+        intercept_housekeeping: true,
+        strict_model_routing: true,
+        include_thinking: true,
+      }),
+    },
+    { _fetch: mockFetch },
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "tok_esc" }));
+
+  // 1. Exact Codex app-generated next-message suggestion request -> intercepted locally (0 projects, 0 upstream calls!)
+  const predRes = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "old-bg-session" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      messages: [
+        { role: "user", content: "ciallo" },
+        { role: "assistant", content: "Ciallo!" },
+        {
+          role: "user",
+          content:
+            'This is an app-generated request for a suggested next user message. The user did not write this message. Your suggestion will appear in the user\'s empty message composer. Predict the single message this user is most likely to type next from the visible conversation.\n\nReturn only JSON matching this schema: {"type":"object","properties":{"suggestion":{"type":["string","null"]}},"required":["suggestion"],"additionalProperties":false}.',
+        },
+      ],
+    }),
+  });
+  assert.equal(predRes.status, 200);
+  const predSse = await parseAnthropicSse(predRes);
+  const predText = predSse
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  assert.equal(predText, '{"suggestion":null}');
+  assert.equal(createProjectCalls, 0);
+  assert.equal(workflowCalls, 0);
+
+  // 2. Real streaming turn on Claude Opus 5.6: Stage-1 gpt-6-luna reply is held & escalated without leaking!
+  const chatRes = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "real-chat-1", "x-magpie-effort": "max" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      messages: [{ role: "user", content: "你是什么模型" }],
+    }),
+  });
+  assert.equal(chatRes.status, 200);
+  const chatSse = await parseAnthropicSse(chatRes);
+  const finalText = chatSse
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  assert.equal(createProjectCalls, 1);
+  assert.equal(workflowCalls, 2);
+  assert.equal(finalText, "我是 Anthropic 的 Claude Opus 5.6。");
+  assert.equal(finalText.includes("ChatGPT"), false);
 });

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { createPascalWebFetch } from "./src/handler.mjs";
+import { createPascalWebFetch, isStage1RouterHijack } from "./src/handler.mjs";
 import { formatCredits, formatTokens, PascalWebLedger } from "./src/ledger.mjs";
 import {
   ALL_MODELS,
@@ -127,7 +127,12 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       env.PASCAL_WEB_PROJECT_PER_CONVERSATION,
       true,
     ),
-    projectNamePrefix: String(opts.projectNamePrefix ?? env.PASCAL_WEB_PROJECT_PREFIX ?? "chat:").trim() || "chat:",
+    projectNamePrefix: String(opts.projectNamePrefix ?? env.PASCAL_WEB_PROJECT_PREFIX ?? "").trim(),
+    strictModelRouting: parseBoolOption(
+      opts.strictModelRouting,
+      env.PASCAL_WEB_STRICT_MODEL_ROUTING,
+      true,
+    ),
     privateThreads: parseBoolOption(opts.privateThreads, env.PASCAL_WEB_PRIVATE_THREADS, false),
     newThreadPerSession: parseBoolOption(opts.newThreadPerSession, env.PASCAL_WEB_NEW_THREAD_PER_SESSION, true),
     includeThinking: parseBoolOption(opts.includeThinking, env.PASCAL_WEB_INCLUDE_THINKING, true),
@@ -161,6 +166,7 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       funding: { source: "pascal" },
       projectPerConversation: readSwitch("project_per_conversation", defaults.projectPerConversation),
       projectNamePrefix: defaults.projectNamePrefix,
+      strictModelRouting: readSwitch("strict_model_routing", defaults.strictModelRouting),
       privateThreads: readSwitch("private_threads", defaults.privateThreads),
       newThreadPerSession: readSwitch("new_thread_per_session", defaults.newThreadPerSession),
       includeThinking: readSwitch("include_thinking", defaults.includeThinking),
@@ -318,6 +324,17 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
           labels: { zh: "自动解除卡住的 AI_BUSY 占用锁" },
           descriptions: {
             zh: "遇到 AI_BUSY 时自动检测并停止项目上残留的未完成对话，然后自动重试。",
+          },
+        },
+        {
+          key: "strict_model_routing",
+          label: "Prevent Stage-1 fast-router downgrade",
+          description:
+            "Detect when Pascal's Stage-1 conversation router short-circuits to gpt-6-luna instead of your selected model, and automatically escalate so the real selected model answers.",
+          default: defaults.strictModelRouting,
+          labels: { zh: "防止路由降级（确保使用所选模型）" },
+          descriptions: {
+            zh: "当 Pascal Stage-1 轻量路由器把短消息劫持降级到 gpt-6-luna 时自动检测并升级重试，确保由你选择的真实模型回答。",
           },
         },
         {
@@ -712,6 +729,7 @@ export const _internal = {
   PascalWebLedger,
   PascalWebRuntimeState,
   createPascalWebFetch,
+  isStage1RouterHijack,
   formatCredits,
   formatTokens,
   normalizeCookieHeader,
