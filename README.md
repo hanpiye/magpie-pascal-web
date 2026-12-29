@@ -99,6 +99,7 @@ magpie provider test pascal-web
 | `new_thread_per_session` | `true` | 按会话隔离独立 AI 线程并增量续传 |
 | `include_thinking` | `true` | 流式输出模型思考过程（Anthropic `thinking` 块） |
 | `intercept_housekeeping` | `true` | 本地响应分类器、标题生成与输入框预测请求 |
+| `auto_recover_busy` | `true` | 遇到 `AI_BUSY` 时自动停止项目上卡住的残留对话并重试 |
 | `show_all_models` | `false` | 显示全部 25 个 Pascal 网页端模型 |
 
 ### 高级选项 / 环境变量

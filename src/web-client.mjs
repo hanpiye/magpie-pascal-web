@@ -89,65 +89,174 @@ function isSignInRedirect(resp) {
   return /sign-in|signin=1|\/login|www\.pascal\.app/i.test(loc);
 }
 
+const FLIGHT_LENGTH_PREFIX_TAGS = new Set([
+  "T", // UTF-8 text chunk (byte-length prefixed, NOT newline terminated!)
+  "b", // Binary blob
+  "A", // ArrayBuffer
+  "O", // Int8Array
+  "o", // Uint8Array
+  "U", // Uint8ClampedArray
+  "S", // Int16Array
+  "s", // Uint16Array
+  "L", // Int32Array
+  "l", // Uint32Array
+  "G", // Float32Array
+  "g", // Float64Array
+  "M", // BigInt64Array
+  "m", // BigUint64Array
+  "V", // DataView
+]);
+
+function resolveFlightValue(val, rows, depth = 0) {
+  if (depth > 16 || val === null || val === undefined) return val;
+
+  if (typeof val === "string") {
+    if (val === "$undefined") return undefined;
+    if (val === "$NaN") return Number.NaN;
+    if (val === "$Infinity") return Number.POSITIVE_INFINITY;
+    if (val === "$-Infinity") return Number.NEGATIVE_INFINITY;
+    if (val.startsWith("$$")) return val.slice(1);
+    if (val.startsWith("$@")) {
+      const targetId = val.slice(2);
+      if (rows.has(targetId)) {
+        return resolveFlightValue(rows.get(targetId), rows, depth + 1);
+      }
+      return val;
+    }
+    if (/^\$[0-9a-f]+$/i.test(val)) {
+      const targetId = val.slice(1);
+      if (rows.has(targetId)) {
+        return resolveFlightValue(rows.get(targetId), rows, depth + 1);
+      }
+    }
+    if (val.startsWith("$D")) {
+      return val.slice(2);
+    }
+    return val;
+  }
+
+  if (Array.isArray(val)) {
+    return val.map((item) => resolveFlightValue(item, rows, depth + 1));
+  }
+
+  if (typeof val === "object" && !Buffer.isBuffer(val) && !(val instanceof Uint8Array)) {
+    if (val.__flightText !== undefined) return val.__flightText;
+    if (val.__rscError) return val;
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = resolveFlightValue(v, rows, depth + 1);
+    }
+    return out;
+  }
+
+  return val;
+}
+
 /**
- * Parses Next.js RSC Flight wire responses (`text/x-component`) from Server Actions:
- *   0:{"a":"$@1","q":"","i":false}
- *   1:{"success":true,"invocationId":"...","threadId":"..."}
+ * Byte-accurate parser for Next.js React Flight (`text/x-component`) Server Action responses.
+ * Properly handles byte-length-prefixed `T<hexByteLen>,<raw UTF-8 bytes>` chunks (which contain
+ * arbitrary newlines and are NOT newline-terminated before the next row ID!), as well as
+ * line-delimited JSON / error rows and recursive `$@<id>` / `$<id>` references.
  */
-export function parseRscActionResponse(rawText) {
-  const text = String(rawText || "");
+export function parseRscActionResponse(rawInput) {
+  const buf = Buffer.isBuffer(rawInput)
+    ? rawInput
+    : rawInput instanceof Uint8Array
+      ? Buffer.from(rawInput.buffer, rawInput.byteOffset, rawInput.byteLength)
+      : Buffer.from(String(rawInput ?? ""), "utf8");
+
+  if (buf.length === 0) return null;
+
   const rows = new Map();
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.replace(/\r$/, "");
-    if (!line) continue;
-    const colonIdx = line.indexOf(":");
-    if (colonIdx <= 0) continue;
-    const id = line.slice(0, colonIdx).trim();
-    const payload = line.slice(colonIdx + 1);
-    if (!id) continue;
+  let pos = 0;
+
+  while (pos < buf.length) {
+    // Skip any leading CR/LF separators between rows
+    while (pos < buf.length && (buf[pos] === 0x0a || buf[pos] === 0x0d)) {
+      pos += 1;
+    }
+    if (pos >= buf.length) break;
+
+    const colonIdx = buf.indexOf(0x3a, pos); // ':'
+    if (colonIdx <= pos) {
+      // Malformed / non-Flight line: skip to next newline
+      const nl = buf.indexOf(0x0a, pos);
+      pos = nl === -1 ? buf.length : nl + 1;
+      continue;
+    }
+
+    const rowId = buf.subarray(pos, colonIdx).toString("utf8").trim();
+    const afterColon = colonIdx + 1;
+    if (!rowId || !/^[0-9a-f]+$/i.test(rowId)) {
+      const nl = buf.indexOf(0x0a, pos);
+      pos = nl === -1 ? buf.length : nl + 1;
+      continue;
+    }
+
+    if (afterColon >= buf.length) break;
+
+    // Check for byte-length-prefixed Flight row: `<id>:<tag><hexByteLen>,<N exact bytes>`
+    const tagChar = String.fromCharCode(buf[afterColon]);
+    let handledLengthPrefixed = false;
+    if (FLIGHT_LENGTH_PREFIX_TAGS.has(tagChar)) {
+      const commaIdx = buf.indexOf(0x2c, afterColon + 1); // ','
+      if (commaIdx > afterColon + 1 && commaIdx - afterColon <= 18) {
+        const hexLen = buf.subarray(afterColon + 1, commaIdx).toString("ascii");
+        if (/^[0-9a-f]+$/i.test(hexLen)) {
+          const byteLen = Number.parseInt(hexLen, 16);
+          if (Number.isSafeInteger(byteLen) && byteLen >= 0) {
+            const dataStart = commaIdx + 1;
+            const dataEnd = Math.min(buf.length, dataStart + byteLen);
+            const slice = buf.subarray(dataStart, dataEnd);
+            rows.set(rowId, tagChar === "T" ? { __flightText: slice.toString("utf8") } : slice);
+            pos = dataEnd;
+            handledLengthPrefixed = true;
+          }
+        }
+      }
+    }
+
+    if (handledLengthPrefixed) continue;
+
+    // Standard newline-delimited Flight row
+    const nlIdx = buf.indexOf(0x0a, afterColon);
+    const lineEnd = nlIdx === -1 ? buf.length : nlIdx;
+    const payload = buf.subarray(afterColon, lineEnd).toString("utf8").replace(/\r$/, "");
+    pos = nlIdx === -1 ? buf.length : nlIdx + 1;
 
     if (payload.startsWith("E{")) {
       let errObj = null;
       try {
         errObj = JSON.parse(payload.slice(1));
       } catch {}
-      rows.set(id, { __rscError: true, error: errObj || { message: payload.slice(1) } });
+      rows.set(rowId, { __rscError: true, error: errObj || { message: payload.slice(1) } });
       continue;
     }
 
     try {
-      rows.set(id, JSON.parse(payload));
+      rows.set(rowId, JSON.parse(payload));
     } catch {
-      rows.set(id, payload);
+      rows.set(rowId, payload);
     }
   }
 
   if (rows.size === 0) {
     try {
-      return JSON.parse(text.trim());
+      return JSON.parse(buf.toString("utf8").trim());
     } catch {
       return null;
     }
   }
 
-  const resolveRef = (val, depth = 0) => {
-    if (depth > 8) return val;
-    if (typeof val === "string" && /^\$@(\w+)$/.test(val)) {
-      const targetId = val.slice(2);
-      if (rows.has(targetId)) {
-        return resolveRef(rows.get(targetId), depth + 1);
-      }
-    }
-    return val;
-  };
-
   const root = rows.get("0");
-  let resolved = root;
+  let target = root;
   if (root && typeof root === "object" && !Array.isArray(root) && typeof root.a === "string") {
-    resolved = resolveRef(root.a);
+    target = root.a;
   } else if (rows.has("1") && (root === undefined || (typeof root === "object" && root !== null && "a" in root))) {
-    resolved = resolveRef(rows.get("1"));
+    target = rows.get("1");
   }
+
+  const resolved = resolveFlightValue(target, rows, 0);
 
   if (resolved?.__rscError) {
     const msg =
@@ -464,7 +573,52 @@ export class PascalWebRuntimeState {
         this.threadCache.set(k, v);
       }
     }
+    // Active tasks & per-project async locks to avoid concurrent AI_BUSY collisions
     this.inFlightTasks = new Set();
+    this.projectLocks = new Map();
+  }
+
+  async acquireProjectLock(origin, cookieHash, projectId, signal) {
+    const lockKey = `${origin}|${cookieHash}|${projectId}`;
+    const prev = this.projectLocks.get(lockKey) || Promise.resolve();
+    let release;
+    const mine = new Promise((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => mine);
+    this.projectLocks.set(lockKey, tail);
+
+    try {
+      if (signal) {
+        if (signal.aborted) throw new Error("aborted");
+        await new Promise((resolve, reject) => {
+          const onAbort = () => reject(new Error("aborted"));
+          signal.addEventListener("abort", onAbort, { once: true });
+          prev.then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      } else {
+        await prev;
+      }
+    } catch (err) {
+      release();
+      if (this.projectLocks.get(lockKey) === tail) {
+        this.projectLocks.delete(lockKey);
+      }
+      throw err;
+    }
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      release();
+      if (this.projectLocks.get(lockKey) === tail) {
+        this.projectLocks.delete(lockKey);
+      }
+    };
   }
 
   getOriginActionState(origin) {
@@ -616,7 +770,8 @@ export class PascalWebRuntimeState {
         );
       }
 
-      const rawText = await resp.text().catch(() => "");
+      const rawBuf = Buffer.from(await resp.arrayBuffer().catch(() => new ArrayBuffer(0)));
+      const rawText = rawBuf.toString("utf8");
       const ct = String(resp.headers?.get?.("content-type") || "").toLowerCase();
       const looksStaleAction =
         resp.status === 404 ||
@@ -636,7 +791,7 @@ export class PascalWebRuntimeState {
         );
       }
 
-      const parsed = parseRscActionResponse(rawText);
+      const parsed = parseRscActionResponse(rawBuf);
       if (parsed === null) {
         const err = makeWebHttpError(502, `Empty/unparseable Server Action response for ${actionName}`);
         err.isStaleAction = true;
@@ -711,6 +866,83 @@ export class PascalWebRuntimeState {
     return pid;
   }
 
+  async loadProjectAiThreadHistory({
+    origin,
+    cookieHeader,
+    projectId,
+    threadId = null,
+    signal,
+    upstreamFetch = globalThis.fetch,
+  }) {
+    return this.invokeServerAction({
+      origin,
+      cookieHeader,
+      pagePath: `/editor/${encodeURIComponent(projectId)}`,
+      routerStateTree: buildEditorRouterStateTree(projectId),
+      actionName: "loadProjectAiThreadHistory",
+      args: [projectId, { threadId: threadId || null }],
+      signal,
+      upstreamFetch,
+    });
+  }
+
+  async clearBusyProjectInvocation({
+    origin,
+    cookieHeader,
+    projectId,
+    threadId = null,
+    signal,
+    upstreamFetch = globalThis.fetch,
+  }) {
+    let hist = null;
+    try {
+      hist = await this.loadProjectAiThreadHistory({
+        origin,
+        cookieHeader,
+        projectId,
+        threadId,
+        signal,
+        upstreamFetch,
+      });
+    } catch (err) {
+      this.log("warn", "loadProjectAiThreadHistory failed while inspecting AI_BUSY lock", {
+        projectId,
+        error: err?.message || String(err),
+      });
+      return { cleared: false, reason: "history_unavailable" };
+    }
+
+    const active = hist?.activeInvocation || null;
+    const resolvedThreadId = active?.threadId || hist?.threadId || threadId || "";
+    const invocationId = active?.id || active?.invocationId || "";
+    const segmentId = active?.workflowSegmentId || active?.segmentId || "";
+
+    if (!resolvedThreadId) {
+      return { cleared: false, reason: "no_active_thread", activeInvocation: active };
+    }
+
+    const stopped = await stopWorkflowRun(
+      origin,
+      cookieHeader,
+      {
+        projectId,
+        threadId: resolvedThreadId,
+        invocationId,
+        segmentId,
+        reason: "user_stop",
+      },
+      this.log,
+      upstreamFetch,
+    );
+
+    return {
+      cleared: stopped,
+      threadId: resolvedThreadId,
+      invocationId,
+      activeInvocation: active,
+    };
+  }
+
   async startNewAiThread({ origin, cookieHeader, projectId, signal, upstreamFetch = globalThis.fetch }) {
     const res = await this.invokeServerAction({
       origin,
@@ -722,6 +954,9 @@ export class PascalWebRuntimeState {
       signal,
       upstreamFetch,
     });
+    if (res?.code === "AI_BUSY") {
+      throw makeWebHttpError(409, res.error || "Pascal project is busy (AI_BUSY).", "AI_BUSY");
+    }
     if (!res?.success || !res?.threadId) {
       throw makeWebHttpError(502, `startNewProjectAiThread failed: ${JSON.stringify(res).slice(0, 220)}`);
     }
@@ -801,6 +1036,9 @@ export class PascalWebRuntimeState {
       upstreamFetch,
     });
 
+    if (res?.code === "AI_BUSY") {
+      throw makeWebHttpError(409, res.error || "Pascal project is busy (AI_BUSY).", "AI_BUSY");
+    }
     if (!res?.success || !res?.invocationId || !res?.threadId) {
       throw makeWebHttpError(
         502,

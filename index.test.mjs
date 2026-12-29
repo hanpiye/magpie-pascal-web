@@ -109,7 +109,7 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.equal(typeof hooks.auth.usage, "function");
   assert.equal(typeof hooks.auth.action, "function");
   assert.equal(hooks.auth.methods.length, 2);
-  assert.equal(hooks.auth.options.length, 5);
+  assert.equal(hooks.auth.options.length, 6);
 
   const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "tok123" } });
   assert.equal(Object.keys(modelsOff).length, _internal.PRIMARY_MODELS.length);
@@ -198,6 +198,26 @@ test("cookie normalization, model/effort resolution, RSC parsing, and JS action 
   );
   assert.equal(parsedRsc.invocationId, "ai_invocation_1");
   assert.equal(parsedRsc.threadId, "ai_thread_1");
+
+  // RSC parser with byte-length-prefixed T-frame (UTF-8 Chinese, newlines, NO newline before row 1!)
+  const hugeChineseText =
+    "<client_instructions>\n你好世界 🚀\n1:{\"fake\":true}\n$$HOME $1\n" + "测试内容\n".repeat(400);
+  const tByteLenHex = Buffer.byteLength(hugeChineseText, "utf8").toString(16);
+  const flightBuf = Buffer.concat([
+    Buffer.from('0:{"a":"$@1","q":"","i":false}\n', "utf8"),
+    Buffer.from(`2:T${tByteLenHex},`, "utf8"),
+    Buffer.from(hugeChineseText, "utf8"),
+    // NO newline between end of T-frame bytes and row 1!
+    Buffer.from(
+      '1:{"success":true,"invocationId":"ai_invocation_big","threadId":"ai_thread_big","message":{"id":"m1","parts":[{"type":"text","text":"$2"}]}}\n',
+      "utf8",
+    ),
+  ]);
+  const parsedFlight = _internal.parseRscActionResponse(flightBuf);
+  assert.equal(parsedFlight.success, true);
+  assert.equal(parsedFlight.invocationId, "ai_invocation_big");
+  assert.equal(parsedFlight.threadId, "ai_thread_big");
+  assert.equal(parsedFlight.message.parts[0].text, hugeChineseText);
 
   assert.throws(
     () =>
@@ -787,4 +807,135 @@ test("multimodal image upload, private threads, SSE stream resume, abort stop, a
   assert.equal(stopCalledWith.threadId, "ai_thread_priv1");
   assert.equal(stopCalledWith.invocationId, "ai_inv_mm");
   assert.equal(stopCalledWith.reason, "user_stop");
+});
+
+test("AI_BUSY auto-recovery, stop-active card action, and per-project request serialization", async () => {
+  let busy = true;
+  let stopPayload = null;
+  let activeConcurrent = 0;
+  let maxConcurrent = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_busy") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        if (busy) {
+          return makeRscResponse({
+            success: false,
+            code: "AI_BUSY",
+            error: "Pascal is already responding to piye han.",
+          });
+        }
+        return makeRscResponse({ success: true, threadId: "ai_thread_recovered", created: true });
+      }
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.loadProjectAiThreadHistory) {
+        return makeRscResponse({
+          success: true,
+          threadId: "ai_thread_stuck",
+          activeInvocation: {
+            id: "ai_invocation_stuck",
+            workflowSegmentId: "ai_workflow_segment_stuck",
+          },
+          messages: [],
+        });
+      }
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.appendAiChatUserMessage) {
+        const args = JSON.parse(init.body);
+        const promptText = args[1].parts[0].text;
+        const hexLen = Buffer.byteLength(promptText, "utf8").toString(16);
+        const bodyBuf = Buffer.concat([
+          Buffer.from('0:{"a":"$@1","q":"","i":false}\n', "utf8"),
+          Buffer.from(`2:T${hexLen},`, "utf8"),
+          Buffer.from(promptText, "utf8"),
+          Buffer.from(
+            `1:${JSON.stringify({
+              success: true,
+              invocationId: "ai_inv_ok",
+              threadId: args[2]?.threadId || "ai_thread_recovered",
+              message: { id: "m_ok", parts: [{ type: "text", text: "$2" }] },
+              isPrivate: false,
+            })}\n`,
+            "utf8",
+          ),
+        ]);
+        return new Response(bodyBuf, {
+          status: 200,
+          headers: { "content-type": "text/x-component; charset=utf-8" },
+        });
+      }
+    }
+    if (u.endsWith("/api/ai/scene/workflow/stop")) {
+      stopPayload = JSON.parse(init.body);
+      busy = false;
+      return Response.json({ ok: true });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      activeConcurrent += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeConcurrent);
+      await new Promise((r) => setTimeout(r, 25));
+      activeConcurrent -= 1;
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: "Recovered OK" },
+          {
+            type: "data-invocation-summary",
+            data: { credits: 0.01, finishReason: "stop", totalUsage: { inputTokens: 200, outputTokens: 10 } },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooks = await PascalWebAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        new_thread_per_session: true,
+        auto_recover_busy: true,
+      }),
+    },
+    { _fetch: mockFetch, projectId: "project_busy", busyRetryMs: 5 },
+  );
+
+  const authObj = { type: "api", key: "tok_busy" };
+  const loaded = await hooks.auth.loader(async () => authObj);
+
+  // Fire two requests simultaneously on the same project:
+  // 1) First encounters AI_BUSY -> inspects history -> stops stuck invocation -> retries and succeeds (with T-frame response!)
+  // 2) Second queues cleanly behind first via per-project lock so maxConcurrent === 1
+  const [resA, resB] = await Promise.all([
+    loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-opus-5-6",
+        stream: false,
+        messages: [{ role: "user", content: "测试中文超长提示词\n".repeat(150) }],
+      }),
+    }),
+    loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-opus-5-6",
+        stream: false,
+        messages: [{ role: "user", content: "Second queued request" }],
+      }),
+    }),
+  ]);
+
+  assert.equal(resA.status, 200);
+  assert.equal(resB.status, 200);
+  assert.equal((await resA.json()).content[0].text, "Recovered OK");
+  assert.equal((await resB.json()).content[0].text, "Recovered OK");
+  assert.equal(maxConcurrent, 1);
+  assert.equal(stopPayload.projectId, "project_busy");
+  assert.equal(stopPayload.threadId, "ai_thread_stuck");
+  assert.equal(stopPayload.invocationId, "ai_invocation_stuck");
+
+  // Also test explicit stop-active card action
+  const actionRes = await hooks.auth.action(async () => authObj, null, { id: "stop-active" });
+  assert.match(actionRes.message, /Cleared active invocation/);
 });

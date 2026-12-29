@@ -125,10 +125,12 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       env.PASCAL_WEB_INTERCEPT_HOUSEKEEPING,
       true,
     ),
+    autoRecoverBusy: parseBoolOption(opts.autoRecoverBusy, env.PASCAL_WEB_AUTO_RECOVER_BUSY, true),
     showAllModels: parseBoolOption(opts.showAllModels, env.PASCAL_WEB_SHOW_ALL_MODELS, false),
     maxContextChars: parseNumberOption(opts.maxContextChars, env.PASCAL_WEB_MAX_CONTEXT_CHARS, 1800000, 32000),
     fullRecentToolTurns: parseNumberOption(opts.fullRecentToolTurns, env.PASCAL_WEB_FULL_RECENT_TOOL_TURNS, 4, 1),
     pingIntervalMs: parseNumberOption(opts.pingIntervalMs, undefined, 3000, 1),
+    busyRetryMs: parseNumberOption(opts.busyRetryMs, undefined, 1500, 1),
     transient5xxMs: parseNumberOption(opts.transient5xxMs, undefined, 2000, 1),
   };
 
@@ -150,9 +152,11 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       newThreadPerSession: readSwitch("new_thread_per_session", defaults.newThreadPerSession),
       includeThinking: readSwitch("include_thinking", defaults.includeThinking),
       interceptHousekeeping: readSwitch("intercept_housekeeping", defaults.interceptHousekeeping),
+      autoRecoverBusy: readSwitch("auto_recover_busy", defaults.autoRecoverBusy),
       maxContextChars: defaults.maxContextChars,
       fullRecentToolTurns: defaults.fullRecentToolTurns,
       pingIntervalMs: defaults.pingIntervalMs,
+      busyRetryMs: defaults.busyRetryMs,
       transient5xxMs: defaults.transient5xxMs,
     };
   };
@@ -285,6 +289,17 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
           },
         },
         {
+          key: "auto_recover_busy",
+          label: "Auto-recover stuck AI_BUSY locks",
+          description:
+            "Automatically stop an orphaned/stuck active invocation on the Pascal project when AI_BUSY is returned, then retry cleanly.",
+          default: defaults.autoRecoverBusy,
+          labels: { zh: "自动解除卡住的 AI_BUSY 占用锁" },
+          descriptions: {
+            zh: "遇到 AI_BUSY 时自动检测并停止项目上残留的未完成对话，然后自动重试。",
+          },
+        },
+        {
           key: "show_all_models",
           label: "Show all 25 Pascal Web models",
           description:
@@ -401,6 +416,11 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
 
         const actions = magpie?.cardActions
           ? [
+              {
+                id: "stop-active",
+                label: "Stop active / unlock busy project",
+                labels: { zh: "解除项目占用（停止进行中的对话）" },
+              },
               {
                 id: "refresh-actions",
                 label: "Refresh web action hashes",
@@ -562,6 +582,32 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
         }
         const settings = getSettings(auth);
 
+        if (id === "stop-active") {
+          const pid = await state.resolveProjectId({
+            origin: settings.origin,
+            cookieHeader,
+            accountDefaults: { projectId: settings.projectId },
+            signal: AbortSignal.timeout(15000),
+            upstreamFetch,
+          });
+          const res = await state.clearBusyProjectInvocation({
+            origin: settings.origin,
+            cookieHeader,
+            projectId: pid,
+            signal: AbortSignal.timeout(15000),
+            upstreamFetch,
+          });
+          return {
+            message: res.cleared
+              ? `Cleared active invocation on project ${pid}`
+              : `No stuck invocation found on project ${pid}`,
+            messages: {
+              zh: res.cleared
+                ? `已停止项目 ${pid} 上卡住的对话并解除占用`
+                : `项目 ${pid} 当前没有检测到进行中的对话`,
+            },
+          };
+        }
         if (id === "reset-credits") {
           ledger.resetAccount(sha256(cookieHeader));
           return {

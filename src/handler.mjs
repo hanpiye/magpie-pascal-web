@@ -533,6 +533,7 @@ async function handleWebWorkflowTurn({
 
   let preOpened = null;
   let preOpenedConsumed = false;
+  let releaseProjectLock = null;
   const cleanup = () => {
     state.inFlightTasks.delete(taskTracker);
     requestSignal?.removeEventListener("abort", onAbort);
@@ -540,28 +541,21 @@ async function handleWebWorkflowTurn({
       preOpenedConsumed = true;
       preOpened.upstream.body.cancel().catch(() => {});
     }
+    if (releaseProjectLock) {
+      const fn = releaseProjectLock;
+      releaseProjectLock = null;
+      fn();
+    }
   };
 
-  async function launchOneTurn({ threadId, startIdx, newThread, extraHint = "", includeAttachments = true }) {
-    let resolvedThreadId = threadId;
-    if (!resolvedThreadId && !isPrivate && settings.newThreadPerSession) {
-      try {
-        const started = await state.startNewAiThread({
-          origin,
-          cookieHeader,
-          projectId,
-          signal: controller.signal,
-          upstreamFetch,
-        });
-        resolvedThreadId = started.threadId;
-      } catch (err) {
-        if (err?.httpStatus === 401 || controller.signal.aborted) throw err;
-        state.log("warn", "startNewProjectAiThread failed; letting appendAiChatUserMessage allocate thread", {
-          error: err.message,
-        });
-      }
-    }
+  try {
+    releaseProjectLock = await state.acquireProjectLock(origin, cookieHash, projectId, controller.signal);
+  } catch {
+    cleanup();
+    return anthropicErrorResponse(499, "api_error", "Request cancelled.");
+  }
 
+  async function launchOneTurn({ threadId, startIdx, newThread, extraHint = "", includeAttachments = true }) {
     const uploadedAttachments = [];
     if (includeAttachments && target.vision) {
       const rawAtts = extractUploadableAttachments(chatMsgs.slice(startIdx));
@@ -601,19 +595,75 @@ async function handleWebWorkflowTurn({
       maxChars: settings.maxContextChars,
     });
 
-    const appended = await state.appendAiChatUserMessage({
-      origin,
-      cookieHeader,
-      projectId,
-      text: turnText,
-      uploadedAttachments,
-      threadId: resolvedThreadId,
-      sessionId: activeSessionId,
-      isPrivate,
-      continueThread: !newThread && Boolean(resolvedThreadId),
-      signal: controller.signal,
-      upstreamFetch,
-    });
+    const maxBusyRetries = 3;
+    let appended = null;
+    for (let busyAttempt = 0; busyAttempt <= maxBusyRetries; busyAttempt++) {
+      try {
+        let resolvedThreadId = threadId;
+        if (!resolvedThreadId && !isPrivate && settings.newThreadPerSession) {
+          try {
+            const started = await state.startNewAiThread({
+              origin,
+              cookieHeader,
+              projectId,
+              signal: controller.signal,
+              upstreamFetch,
+            });
+            resolvedThreadId = started.threadId;
+          } catch (err) {
+            if (err?.httpStatus === 401 || err?.pascalCode === "AI_BUSY" || controller.signal.aborted) {
+              throw err;
+            }
+            state.log("warn", "startNewProjectAiThread failed; letting appendAiChatUserMessage allocate thread", {
+              error: err.message,
+            });
+          }
+        }
+
+        appended = await state.appendAiChatUserMessage({
+          origin,
+          cookieHeader,
+          projectId,
+          text: turnText,
+          uploadedAttachments,
+          threadId: resolvedThreadId,
+          sessionId: activeSessionId,
+          isPrivate,
+          continueThread: !newThread && Boolean(resolvedThreadId),
+          signal: controller.signal,
+          upstreamFetch,
+        });
+        break;
+      } catch (err) {
+        if (err?.pascalCode === "AI_BUSY" && busyAttempt < maxBusyRetries && !controller.signal.aborted) {
+          state.log("warn", "Pascal Web project reported AI_BUSY; attempting recovery and retry", {
+            projectId,
+            attempt: busyAttempt + 1,
+            autoRecoverBusy: settings.autoRecoverBusy,
+          });
+          if (settings.autoRecoverBusy) {
+            const rec = await state.clearBusyProjectInvocation({
+              origin,
+              cookieHeader,
+              projectId,
+              threadId,
+              signal: controller.signal,
+              upstreamFetch,
+            });
+            state.log("info", "Pascal Web AI_BUSY recovery inspection complete", {
+              projectId,
+              cleared: rec.cleared,
+              threadId: rec.threadId || null,
+              invocationId: rec.invocationId || null,
+              reason: rec.reason || null,
+            });
+          }
+          await sleep(settings.busyRetryMs, controller.signal);
+          continue;
+        }
+        throw err;
+      }
+    }
 
     const finalThreadId = appended.threadId;
     const invocationId = appended.invocationId;
@@ -651,6 +701,8 @@ async function handleWebWorkflowTurn({
           await sleep(settings.transient5xxMs, controller.signal);
           continue;
         }
+        // Release the newly created invocation on Pascal so the project is never left stuck in AI_BUSY
+        taskTracker.cancel();
         throw err;
       }
     }
@@ -726,7 +778,7 @@ async function handleWebWorkflowTurn({
       status,
       errType,
       err.message,
-      status === 403 || status === 402 ? { "x-magpie-sign-in": "kept" } : {},
+      status === 403 || status === 402 || status === 409 ? { "x-magpie-sign-in": "kept" } : {},
     );
   }
 
