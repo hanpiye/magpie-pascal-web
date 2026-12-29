@@ -1,0 +1,55 @@
+{
+  "name": "magpie-pascal-web",
+  "version": "0.1.0",
+  "description": "Magpie & OpenCode provider plugin that connects directly to Pascal Editor web chat (editor.pascal.app) via browser session cookie (no API key required)",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode.mjs",
+    "./server": "./opencode.mjs"
+  },
+  "files": [
+    "opencode.mjs",
+    "index.mjs",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "pascal",
+    "pascal-web",
+    "claude",
+    "anthropic",
+    "provider"
+  ],
+  "license": "MIT",
+  "author": "hanpiye",
+  "homepage": "https://github.com/hanpiye/magpie-pascal-web#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hanpiye/magpie-pascal-web.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hanpiye/magpie-pascal-web/issues"
+  },
+  "scripts": {
+    "test": "node --test index.test.mjs",
+    "check": "node --check opencode.mjs && node --check index.mjs && node --check src/models.mjs && node --check src/ledger.mjs && node --check src/protocol.mjs && node --check src/web-client.mjs && node --check src/handler.mjs"
+  },
+  "magpie": {
+    "name": "Pascal Web",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzBmMTcyYSIvPjxwYXRoIGQ9Ik05IDIzVjloNy41YTUgNSAwIDAgMSAwIDEwSDEzdjRIOXptNC04aDMuNWExLjUgMS41IDAgMCAwIDAtM0gxM3YzeiIgZmlsbD0iIzM4YmRmOCIvPjxjaXJjbGUgY3g9IjIzLjUiIGN5PSIyMS41IiByPSIzLjUiIGZpbGw9IiMyMmM1NWUiLz48L3N2Zz4=",
+    "maxConcurrency": 4,
+    "summary": {
+      "en": "Use Pascal Editor web chat (editor.pascal.app) directly in Magpie via session cookie — supports free daily credits, real-time streaming, and all 20+ models.",
+      "zh": "通过网页登录 Cookie 直接在 Magpie 中使用 Pascal Editor 网页端对话（支持免费每日积分、实时流式输出及全部 20+ 模型，无需 API Key）。"
+    }
+  }
+}

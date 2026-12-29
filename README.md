@@ -1,0 +1,131 @@
+# magpie-pascal-web
+
+通过浏览器登录态（Better Auth Cookie）**直接从 [`https://editor.pascal.app/`](https://editor.pascal.app/) 网页端 AI 对话接口发送请求**的 **[Magpie](https://usemagpie.ai)**（同时兼容 OpenCode 1.x）Provider 插件。零第三方依赖，**无需创建 `sk_live_...` API Key**。
+
+---
+
+## 与 `magpie-pascal`（API Key 版）的区别
+
+| 对比项 | `magpie-pascal-web`（本插件） | `magpie-pascal`（API Key 版） |
+| --- | --- | --- |
+| 鉴权方式 | 网页登录 Cookie（Better Auth） | `sk_live_...` API Key |
+| Provider ID | `pascal-web`（可与 `pascal` 共存） | `pascal` |
+| 上游接口 | `/api/ai/scene/workflow` + 网页 AI 线程 | Saved Automations + `/api/v1/responses` |
+| 免费每日积分（150/天） | **支持**（网页聊天可用 Free 模型与每日免费额度） | 不支持（仅付费积分） |
+| 流式输出 | **全模型原生 SSE 实时流式输出（含 Thinking）** | Automations 需轮询，仅 Architect 流式 |
+| 上下文限制 | 无 32 KB 事件上限，且支持全模型同线程增量续传 | Automations 32 KB 上限需临时文件溢出 |
+| 多模态附件 | **原生支持图片（`image/*`）与 PDF 附件上传** | 仅文本 |
+| 真实积分余额 | **实时读取 `/api/credits` 与套餐/每日额度** | 仅本地统计已用积分 |
+
+---
+
+## 核心特性
+
+- **原生网页端 Workflow 流式通道**：直接走 `editor.pascal.app` 网页聊天接口（`appendAiChatUserMessage` + `POST /api/ai/scene/workflow`），原生消费 Vercel AI UI Message Stream (`v1`)，实时输出 `thinking_delta` 与 `text_delta`，支持全部 20+ 模型与 4 档 Architect。
+- **支持免费每日积分 & 真实余额显示**：无需付费 API Key 即可使用 Free 账号的每日 150 免费积分（以及 Starter / Pro / Max 套餐额度）；Magpie 用量卡片实时展示账号邮箱、套餐剩余积分、每日免费额度、总余额与会话过期时间。
+- **Server Action 哈希自动发现与自愈**：内置当前 Next.js Server Action 哈希；当 `editor.pascal.app` 发版导致哈希变化时，插件会自动从实时页面脚本抓取最新哈希与 `x-deployment-id` 并无缝重试。
+- **按会话隔离线程 & 增量续传**：每个会话自动分配独立的 `ai_thread_...`（支持开启私密线程模式），同会话多轮仅增量发送新增消息并持久化线程映射，最大化复用服务端提示词缓存。
+- **本地工具调用桥接（Claude Code / OpenCode / Cline）**：自动注入精简工具目录，将 JSON 决策（及 `<tool_call>` 回退）还原为标准 Anthropic `tool_use` 块；遇 3D 场景助手拒答时自动重试。
+- **原生图片 / PDF 多模态上传**：自动将 Anthropic 请求中的 Base64 图片与 PDF 通过 `/api/projects/{id}/files/uploads` 上传并作为网页聊天附件发送。
+- **断连自动停止**：客户端取消请求时立即调用 `POST /api/ai/scene/workflow/stop`，避免后台继续消耗积分。
+- **内部辅助请求本地处理**：本地直接响应 Claude Code Auto Mode 分类器、提示建议、标题生成及 Codex 输入框预测请求，节省积分。
+
+---
+
+## 安装
+
+### 方式一：通过 GitHub 直接安装（推荐）
+
+```bash
+magpie plugin add github:hanpiye/magpie-pascal-web
+```
+
+### 方式二：通过本地目录安装
+
+```bash
+magpie plugin add ./magpie-pascal-web
+```
+
+或在 Magpie 桌面端打开 **Plugins → Add a plugin**，直接输入 `github:hanpiye/magpie-pascal-web` 或选择本地 `magpie-pascal-web` 目录即可（Provider ID 为 `pascal-web`，可与 `magpie-pascal` 同时安装使用）。
+
+---
+
+## 获取 Cookie 并登录
+
+1. 在浏览器中打开并登录 [`https://editor.pascal.app/`](https://editor.pascal.app/)，确保账号下至少有 1 个项目。
+2. 打开浏览器开发者工具（`F12`）：
+   - **方式 A（推荐）**：切换到 **Application → Cookies → `https://editor.pascal.app`**，复制 **`__Secure-better-auth.session_token`** 的 **Value**（只需复制值，插件会自动补全 Cookie 名）。
+   - **方式 B**：切换到 **Network**，点击任意发往 `editor.pascal.app/api/...` 的请求，复制请求头中的整段 **`Cookie`**。
+3. 在 Magpie 中登录：
+
+```bash
+magpie plugin login pascal-web
+magpie provider test pascal-web
+```
+
+登录时插件会立即调用 `/api/auth/get-session` 和 `/api/projects` 校验登录态并自动识别你的邮箱与默认项目。
+
+---
+
+## 支持的模型
+
+默认展示 10 个主力模型（`pascal-web/<模型ID>`）：
+
+| 模型 ID | 显示名称 | 档位 | 上下文 / 输出 |
+| --- | --- | --- | --- |
+| `pascal-web/claude-opus-5-6` | Claude Opus 5.6 (Pascal Web) | Pro | 1M / 128K |
+| `pascal-web/claude-sonnet-5-6` | Claude Sonnet 5.6 (Pascal Web) | **Free** | 1M / 128K |
+| `pascal-web/claude-fable-5-2` | Claude Fable 5.2 (Pascal Web) | Pro | 1M / 128K |
+| `pascal-web/claude-haiku-5-5` | Claude Sonnet 5.6 Fast (Pascal Web) | **Free** | 1M / 128K |
+| `pascal-web/gpt-6-3-astra` | GPT-6.3 Astra (Pascal Web) | Pro | 1.05M / 128K |
+| `pascal-web/gpt-6-2-sol` | GPT-6.2 Sol (Pascal Web) | **Free** | 1.05M / 128K |
+| `pascal-web/gemini-4-neon` | Gemini 4 Neon (Pascal Web) | Pro | 1.05M / 128K |
+| `pascal-web/gemini-helium` | Gemini Helium (Pascal Web) | **Free** | 1.05M / 128K |
+| `pascal-web/architect-pro` | Architect Pro (Pascal Web) | Pro | 1M / 128K |
+| `pascal-web/architect-high` | Architect High (Pascal Web) | Pro | 1M / 128K |
+
+在 Magpie 的 **Providers → Pascal Web** 开启 **「显示全部 25 个 Pascal 网页端模型」**（`show_all_models`）后，还可额外列出：
+`architect-medium`、`architect-low`、`gpt-6-2-astra`、`gpt-6-sol`、`gpt-6-1-terra`、`gpt-6-luna`、`claude-fable-5-1`、`gemini-4-carbon`、`gemini-4-argon`、`deepseek-v4-pro`、`deepseek-v4-1-flash`、`glm-5-4`、`kimi-k3-1-pro`、`amazon-ergo-1-0`、`grok-4-7`。
+
+---
+
+## 配置项
+
+### Magpie 界面开关（Providers → Pascal Web）
+
+| 开关 Key | 默认值 | 说明 |
+| --- | --- | --- |
+| `private_threads` | `false` | 使用私密 AI 线程，不与网页编辑器主聊天记录混用 |
+| `new_thread_per_session` | `true` | 按会话隔离独立 AI 线程并增量续传 |
+| `include_thinking` | `true` | 流式输出模型思考过程（Anthropic `thinking` 块） |
+| `intercept_housekeeping` | `true` | 本地响应分类器、标题生成与输入框预测请求 |
+| `show_all_models` | `false` | 显示全部 25 个 Pascal 网页端模型 |
+
+### 高级选项 / 环境变量
+
+| 选项 Key | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `origin` | `PASCAL_WEB_ORIGIN` | `https://editor.pascal.app` | Pascal 服务地址 |
+| `projectId` | `PASCAL_WEB_PROJECT_ID` | 自动探测 | 默认用于挂载 AI 线程的项目 ID |
+| `organizationId` | `PASCAL_WEB_ORG_ID` | 空 | 组织 ID（可选） |
+| `maxContextChars` | `PASCAL_WEB_MAX_CONTEXT_CHARS` | `1800000` | 单轮最大文本字符数 |
+| `fullRecentToolTurns` | `PASCAL_WEB_FULL_RECENT_TOOL_TURNS` | `4` | 新线程回放时完整保留的最近工具返回轮数 |
+
+---
+
+## 发布到 Magpie 插件发现页
+
+根据 [Magpie 插件文档](https://usemagpie.ai/docs/plugins)，在 GitHub 仓库设置中添加 **`magpie-plugin`** Topic 后，Magpie 的 **Plugins → Discover → Unofficial, on GitHub** 会在数分钟内自动收录展示。
+
+---
+
+## 本地校验与测试
+
+```bash
+npm run check
+npm test
+```
+
+## 许可
+
+基于 [MIT License](./LICENSE) 开源。

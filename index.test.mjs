@@ -1,0 +1,790 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import * as entryMod from "./opencode.mjs";
+import { PascalWebAuthPlugin, _internal } from "./index.mjs";
+
+const __dir = dirname(fileURLToPath(import.meta.url));
+
+function makeSseStream(chunks) {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      for (const item of chunks) {
+        if (typeof item === "string") {
+          controller.enqueue(encoder.encode(item));
+        } else {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(item)}\n\n`));
+        }
+      }
+      controller.close();
+    },
+  });
+}
+
+function makeRscResponse(obj, status = 200) {
+  const body = `0:{"a":"$@1","q":"","i":false}\n1:${JSON.stringify(obj)}\n`;
+  return new Response(body, {
+    status,
+    headers: { "content-type": "text/x-component; charset=utf-8" },
+  });
+}
+
+async function parseAnthropicSse(response) {
+  const text = await response.text();
+  const events = [];
+  for (const chunk of text.split("\n\n")) {
+    const lines = chunk.split("\n").filter(Boolean);
+    let event = null;
+    let data = null;
+    for (const line of lines) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      if (line.startsWith("data:")) {
+        try {
+          data = JSON.parse(line.slice(5).trim());
+        } catch {
+          data = line.slice(5).trim();
+        }
+      }
+    }
+    if (event || data !== null) events.push({ event, data });
+  }
+  return events;
+}
+
+function makeMockMagpie(optionMap = {}, cardActions = true) {
+  return {
+    cardActions,
+    option(provider, key) {
+      assert.equal(provider, "pascal-web");
+      return optionMap[key] === true;
+    },
+  };
+}
+
+test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contract", async () => {
+  const pkg = JSON.parse(readFileSync(join(__dir, "package.json"), "utf8"));
+  assert.equal(pkg.name, "magpie-pascal-web");
+  assert.equal(pkg.type, "module");
+  assert.equal(pkg.main, "./opencode.mjs");
+  assert.match(pkg.magpie.icon, /^data:image\/svg\+xml;base64,/);
+  assert.ok(readFileSync(join(__dir, "LICENSE"), "utf8").includes("MIT License"));
+
+  // OpenCode 1.x requires entry module to export ONLY plugin functions
+  const exportedEntries = Object.entries(entryMod);
+  assert.ok(exportedEntries.length >= 1);
+  for (const [key, val] of exportedEntries) {
+    assert.equal(typeof val, "function", `opencode.mjs export ${key} must be a function`);
+  }
+
+  const hooks = await entryMod.PascalWebAuthPlugin({
+    client: { app: { log: async () => {} } },
+    magpie: makeMockMagpie({
+      private_threads: false,
+      new_thread_per_session: true,
+      include_thinking: true,
+      intercept_housekeeping: true,
+      show_all_models: false,
+    }),
+  });
+
+  const cfg = { provider: {} };
+  await hooks.config(cfg);
+  const p = cfg.provider["pascal-web"];
+  assert.ok(p);
+  assert.equal(p.npm, "@ai-sdk/anthropic");
+  assert.equal(p.website, "https://editor.pascal.app/");
+  assert.equal(Object.keys(p.models).length, _internal.PRIMARY_MODELS.length);
+  assert.ok(p.models["claude-opus-5-6"]);
+  assert.ok(p.models["claude-sonnet-5-6"]);
+  assert.ok(p.models["gemini-helium"]);
+  assert.ok(p.models["architect-pro"]);
+
+  assert.equal(hooks.auth.provider, "pascal-web");
+  assert.equal(typeof hooks.auth.loader, "function");
+  assert.equal(typeof hooks.auth.usage, "function");
+  assert.equal(typeof hooks.auth.action, "function");
+  assert.equal(hooks.auth.methods.length, 2);
+  assert.equal(hooks.auth.options.length, 5);
+
+  const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "tok123" } });
+  assert.equal(Object.keys(modelsOff).length, _internal.PRIMARY_MODELS.length);
+  assert.equal(modelsOff["claude-sonnet-5-6"].capabilities.input.image, true);
+  assert.equal(modelsOff["claude-sonnet-5-6"].capabilities.input.pdf, true);
+
+  const hooksAll = await PascalWebAuthPlugin({
+    magpie: makeMockMagpie({ show_all_models: true }),
+  });
+  const modelsOn = await hooksAll.provider.models(p, { auth: { type: "api", key: "tok123" } });
+  assert.equal(Object.keys(modelsOn).length, _internal.ALL_MODELS.length);
+  assert.ok(modelsOn["deepseek-v4-1-flash"]);
+  assert.equal(modelsOn["deepseek-v4-1-flash"].capabilities.input.image, false);
+  assert.ok(modelsOn["glm-5-4"]);
+  assert.ok(modelsOn["grok-4-7"]);
+
+  const hdrOut = { headers: {} };
+  await hooks["chat.headers"]({ model: { providerID: "pascal-web" }, sessionID: "sess-abc" }, hdrOut);
+  assert.equal(hdrOut.headers["x-pascal-web-session"], "sess-abc");
+});
+
+test("cookie normalization, model/effort resolution, RSC parsing, and JS action scraping", () => {
+  assert.equal(
+    _internal.normalizeCookieHeader("bare_token.sig123"),
+    "__Secure-better-auth.session_token=bare_token.sig123; better-auth.session_token=bare_token.sig123",
+  );
+  assert.equal(
+    _internal.normalizeCookieHeader("Cookie: __Secure-better-auth.session_token=abc.def; foo=bar\n"),
+    "__Secure-better-auth.session_token=abc.def; foo=bar",
+  );
+  assert.equal(_internal.normalizeCookieHeader("   "), "");
+
+  // Model & effort resolution
+  assert.deepEqual(_internal.resolveTargetWorkflow("pascal-web/claude-opus-5-6", {}, "max"), {
+    engine: "model",
+    modelId: "claude-opus-5-6",
+    architectEffort: undefined,
+    effort: "max",
+    modelKey: "claude-opus-5-6",
+    vision: true,
+  });
+  assert.deepEqual(_internal.resolveTargetWorkflow("gemini-helium", {}, "xhigh"), {
+    engine: "model",
+    modelId: "gemini-helium",
+    architectEffort: undefined,
+    effort: "high",
+    modelKey: "gemini-helium",
+    vision: true,
+  });
+  assert.deepEqual(_internal.resolveTargetWorkflow("deepseek-v4-pro", {}, "high"), {
+    engine: "model",
+    modelId: "deepseek-v4-pro",
+    architectEffort: undefined,
+    effort: undefined,
+    modelKey: "deepseek-v4-pro",
+    vision: false,
+  });
+  assert.deepEqual(_internal.resolveTargetWorkflow("glm-5-3", {}, "medium"), {
+    engine: "model",
+    modelId: "glm-5-4",
+    architectEffort: undefined,
+    effort: "high",
+    modelKey: "glm-5-4",
+    vision: true,
+  });
+  assert.deepEqual(_internal.resolveTargetWorkflow("claude-haiku-4-5", { thinking: { type: "disabled" } }), {
+    engine: "model",
+    modelId: "gpt-6-luna",
+    architectEffort: undefined,
+    effort: "off",
+    modelKey: "gpt-6-luna",
+    vision: true,
+  });
+  assert.deepEqual(_internal.resolveTargetWorkflow("claude-opus-5-6-architect-pro", {}), {
+    engine: "architect",
+    modelId: "claude-opus-5-6",
+    architectEffort: "pro",
+    effort: undefined,
+    modelKey: "architect-pro",
+    vision: true,
+  });
+
+  // RSC parser
+  const parsedRsc = _internal.parseRscActionResponse(
+    '0:{"a":"$@1","q":"","i":false}\n1:{"success":true,"invocationId":"ai_invocation_1","threadId":"ai_thread_1"}\n',
+  );
+  assert.equal(parsedRsc.invocationId, "ai_invocation_1");
+  assert.equal(parsedRsc.threadId, "ai_thread_1");
+
+  assert.throws(
+    () =>
+      _internal.parseRscActionResponse(
+        '0:{"a":"$@1"}\n1:E{"digest":"12345","message":"Failed to find Server Action"}\n',
+      ),
+    /Failed to find Server Action/,
+  );
+
+  // Action hash & chunk extraction
+  const jsSample =
+    'eK=(0,ab.createServerReference)("1111111111111111111111111111111111111111",ab.callServer,void 0,ab.findSourceMapURL,"appendAiChatUserMessage"),eQ=(0,ab.createServerReference)("2222222222222222222222222222222222222222",ab.callServer,void 0,ab.findSourceMapURL,"startNewProjectAiThread")';
+  const refs = _internal.extractServerReferencesFromJs(jsSample);
+  assert.equal(refs.appendAiChatUserMessage, "1111111111111111111111111111111111111111");
+  assert.equal(refs.startNewProjectAiThread, "2222222222222222222222222222222222222222");
+
+  const htmlSample =
+    '<script src="/_next/static/immutable/chunks/abc123.js?dpl=dpl_TestDeploy999"></script><script src="/_next/static/chunks/def456.js"></script>';
+  const scraped = _internal.extractChunkUrlsAndDeployment(htmlSample);
+  assert.equal(scraped.deploymentId, "dpl_TestDeploy999");
+  assert.deepEqual(scraped.chunks, [
+    "/_next/static/immutable/chunks/abc123.js?dpl=dpl_TestDeploy999",
+    "/_next/static/chunks/def456.js",
+  ]);
+});
+
+test("cookie login validation, connectivity probe, local housekeeping, usage card, and card actions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pascal-web-test-"));
+  try {
+    let sessionValid = true;
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("/api/auth/get-session")) {
+        if (!sessionValid) return Response.json(null);
+        return Response.json({
+          session: { id: "sess_1", userId: "user_1", expiresAt: "2027-01-30T00:00:00.000Z" },
+          user: { id: "user_1", email: "alice@example.com", name: "Alice" },
+        });
+      }
+      if (u.includes("/api/projects")) {
+        return Response.json({
+          nextCursor: null,
+          projects: [{ id: "project_demo", projectId: "project_demo", name: "My Scratch" }],
+        });
+      }
+      if (u.includes("/api/credits")) {
+        return Response.json({ paid: 1920.5, total: 2070.5, canManageBilling: true, scope: { type: "user" } });
+      }
+      if (u.includes("/settings?view=usage") && init.method === "POST") {
+        const actionId = init.headers?.["Next-Action"];
+        if (actionId === _internal.DEFAULT_SERVER_ACTIONS.readMyWorkspaceUsage) {
+          return makeRscResponse({
+            plan: { tier: "pro" },
+            credits: {
+              plan: { left: 1920.5, total: 25000, resetsAt: "2027-01-01T00:00:00.000Z" },
+              bought: { left: 150 },
+            },
+          });
+        }
+        if (actionId === _internal.DEFAULT_SERVER_ACTIONS.getMyCreditPools) {
+          return makeRscResponse({
+            personal: { dailyAllowance: 150, freeRemaining: 120 },
+          });
+        }
+      }
+      if (u.endsWith("/editor/project_demo") && (!init.method || init.method === "GET")) {
+        return new Response('<script src="/_next/static/immutable/chunks/editor_new.js?dpl=dpl_Fresh12345"></script>', {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (u.includes("editor_new.js")) {
+        return new Response(
+          '(0,ab.createServerReference)("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",ab.callServer,void 0,ab.findSourceMapURL,"appendAiChatUserMessage")',
+          { status: 200, headers: { "content-type": "application/javascript" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+    };
+
+    const hooks = await PascalWebAuthPlugin(
+      { directory: dir, magpie: makeMockMagpie({ intercept_housekeeping: true }, true) },
+      { _fetch: mockFetch },
+    );
+
+    // 1. Authorize valid cookie
+    const okLogin = await hooks.auth.methods[0].authorize({ cookie: "my_session_token_xyz" });
+    assert.equal(okLogin.type, "success");
+    assert.equal(okLogin.metadata.email, "alice@example.com");
+    assert.equal(okLogin.metadata.userId, "user_1");
+    assert.ok(okLogin.key.includes("__Secure-better-auth.session_token=my_session_token_xyz"));
+
+    // 2. Connectivity probe & local housekeeping
+    const loaded = await hooks.auth.loader(async () => ({
+      type: "api",
+      key: okLogin.key,
+      metadata: okLogin.metadata,
+    }));
+
+    const probeRes = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-sonnet-5-6",
+        max_tokens: 1,
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(probeRes.status, 200);
+    assert.equal((await probeRes.json()).content[0].text, "OK");
+
+    const hkRes = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-sonnet-5-6",
+        stream: false,
+        system: "Respond with <block>no</block> if allowed.",
+        messages: [{ role: "user", content: "<transcript>git status</transcript>" }],
+      }),
+    });
+    assert.equal(hkRes.status, 200);
+    assert.equal((await hkRes.json()).content[0].text, "<block>no</block>");
+
+    // 3. Usage card returns live plan, credits, free daily pool, and session expiry
+    const usage = await hooks.auth.usage(async () => ({
+      type: "api",
+      key: okLogin.key,
+      metadata: okLogin.metadata,
+    }));
+    assert.equal(usage.plan, "Pascal Pro");
+    assert.equal(usage.user, "alice@example.com");
+    assert.equal(usage.balance, "2,070.5 cr");
+    assert.equal(usage.signIn, "renewed");
+    assert.ok(usage.windows.some((w) => w.name === "Pascal Pro credits" && w.limit === 25000));
+    assert.ok(usage.windows.some((w) => w.name === "Free daily credits" && w.limit === 150));
+    assert.ok(usage.windows.some((w) => w.name === "Web session" && w.display.includes("2027-01-30")));
+
+    // 4. Card actions: refresh-actions and reset-credits
+    const refreshRes = await hooks.auth.action(
+      async () => ({ type: "api", key: okLogin.key, metadata: okLogin.metadata }),
+      null,
+      { id: "refresh-actions" },
+    );
+    assert.match(refreshRes.message, /Refreshed/);
+
+    const resetRes = await hooks.auth.action(
+      async () => ({ type: "api", key: okLogin.key, metadata: okLogin.metadata }),
+      null,
+      { id: "reset-credits" },
+    );
+    assert.match(resetRes.message, /Reset local credit counter/);
+
+    // 5. Expired session reports signIn: "expired" and fails authorize
+    sessionValid = false;
+    const expiredUsage = await hooks.auth.usage(async () => ({
+      type: "api",
+      key: okLogin.key,
+      metadata: okLogin.metadata,
+    }));
+    assert.equal(expiredUsage.signIn, "expired");
+    const badLogin = await hooks.auth.methods[0].authorize({ cookie: "expired_tok" });
+    assert.equal(badLogin.type, "failed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("live streaming chat, multi-turn thread continuation, thinking deltas, and persistent ledger", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pascal-web-chat-"));
+  try {
+    let startThreadCalls = 0;
+    const appendedBodies = [];
+    const workflowPayloads = [];
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("/api/projects")) {
+        return Response.json({ projects: [{ id: "project_chat1", name: "Scratch" }] });
+      }
+      if (u.endsWith("/editor/project_chat1") && init.method === "POST") {
+        const action = init.headers?.["Next-Action"];
+        const args = JSON.parse(init.body);
+        if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+          startThreadCalls += 1;
+          return makeRscResponse({ success: true, threadId: "ai_thread_ABC", created: true });
+        }
+        if (action === _internal.DEFAULT_SERVER_ACTIONS.appendAiChatUserMessage) {
+          appendedBodies.push(args);
+          return makeRscResponse({
+            success: true,
+            invocationId: `ai_invocation_${appendedBodies.length}`,
+            threadId: args[2]?.threadId || "ai_thread_ABC",
+            isPrivate: false,
+          });
+        }
+      }
+      if (u.endsWith("/api/ai/scene/workflow")) {
+        const payload = JSON.parse(init.body);
+        workflowPayloads.push(payload);
+        const turnNum = workflowPayloads.length;
+        return new Response(
+          makeSseStream([
+            ": heartbeat\n\n",
+            { type: "start", messageId: `ai_resp_${turnNum}` },
+            { type: "reasoning-start", id: "r1" },
+            { type: "reasoning-delta", id: "r1", delta: `Thinking turn ${turnNum}` },
+            { type: "reasoning-end", id: "r1" },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: turnNum === 1 ? "Hello " : "Second " },
+            { type: "text-delta", id: "t1", delta: turnNum === 1 ? "world!" : "reply!" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: turnNum === 1 ? 0.25 : 0.15,
+                finishReason: "stop",
+                invocationId: payload.invocationId,
+                threadId: payload.threadId,
+                totalUsage: {
+                  inputTokens: turnNum === 1 ? 1000 : 1400,
+                  outputTokens: 50,
+                  cacheReadTokens: turnNum === 1 ? 0 : 900,
+                  cacheWriteTokens: turnNum === 1 ? 800 : 0,
+                },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream",
+              "x-vercel-ai-ui-message-stream": "v1",
+              "x-workflow-run-id": `wrun_${turnNum}`,
+            },
+          },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+    };
+
+    const hooks = await PascalWebAuthPlugin(
+      {
+        directory: dir,
+        magpie: makeMockMagpie({
+          new_thread_per_session: true,
+          include_thinking: true,
+          intercept_housekeeping: true,
+        }),
+      },
+      { _fetch: mockFetch },
+    );
+
+    const authObj = { type: "api", key: "__Secure-better-auth.session_token=live_tok", metadata: {} };
+    const loaded = await hooks.auth.loader(async () => authObj);
+
+    // Turn 1 (streaming)
+    const r1 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": "conv-1", "x-magpie-effort": "high" },
+      body: JSON.stringify({
+        model: "claude-sonnet-5-6",
+        stream: true,
+        system: "Be concise.",
+        messages: [{ role: "user", content: "Say hello" }],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    const evs1 = await parseAnthropicSse(r1);
+    const thinking1 = evs1
+      .filter((e) => e.data?.delta?.type === "thinking_delta")
+      .map((e) => e.data.delta.thinking)
+      .join("");
+    const text1 = evs1
+      .filter((e) => e.data?.delta?.type === "text_delta")
+      .map((e) => e.data.delta.text)
+      .join("");
+    assert.equal(thinking1, "Thinking turn 1");
+    assert.equal(text1, "Hello world!");
+    assert.equal(startThreadCalls, 1);
+    assert.equal(appendedBodies[0][2].continueThread, false);
+    assert.ok(appendedBodies[0][1].parts[0].text.includes("<client_instructions>"));
+    assert.equal(workflowPayloads[0].engine, "model");
+    assert.equal(workflowPayloads[0].modelId, "claude-sonnet-5-6");
+    assert.equal(workflowPayloads[0].effort, "high");
+
+    const delta1 = evs1.find((e) => e.event === "message_delta");
+    assert.equal(delta1.data.usage.cache_creation_input_tokens, 800);
+    assert.equal(delta1.data.usage.input_tokens, 200);
+
+    // Turn 2 on same session -> reuses ai_thread_ABC incrementally without startNewProjectAiThread!
+    const r2 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": "conv-1" },
+      body: JSON.stringify({
+        model: "claude-sonnet-5-6",
+        stream: true,
+        system: "Be concise.",
+        messages: [
+          { role: "user", content: "Say hello" },
+          { role: "assistant", content: "Hello world!" },
+          { role: "user", content: "Follow up question" },
+        ],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    const evs2 = await parseAnthropicSse(r2);
+    const text2 = evs2
+      .filter((e) => e.data?.delta?.type === "text_delta")
+      .map((e) => e.data.delta.text)
+      .join("");
+    assert.equal(text2, "Second reply!");
+    assert.equal(startThreadCalls, 1);
+    assert.equal(appendedBodies[1][2].continueThread, true);
+    assert.equal(appendedBodies[1][2].threadId, "ai_thread_ABC");
+    // Turn 2 sends ONLY the new message (no duplicated Turn 1 instructions)
+    assert.equal(appendedBodies[1][1].parts[0].text, "Follow up question");
+
+    const delta2 = evs2.find((e) => e.event === "message_delta");
+    assert.equal(delta2.data.usage.cache_read_input_tokens, 900);
+    assert.equal(delta2.data.usage.input_tokens, 500);
+
+    // Verify ledger persisted both credits (0.25 + 0.15 = 0.4) and thread entry
+    const persisted = JSON.parse(readFileSync(join(dir, "pascal-web-ledger.json"), "utf8"));
+    const acct = Object.values(persisted.accounts)[0];
+    assert.ok(Math.abs(acct.totalCredits - 0.4) < 1e-6);
+    assert.equal(acct.totalRuns, 2);
+    assert.equal(Object.keys(persisted.threads).length >= 1, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tool-use JSON protocol with automatic 3D-scene refusal retry and Server Action stale-hash self-healing", async () => {
+  let staleHit = false;
+  let workflowCalls = 0;
+  const FRESH_APPEND_HASH = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/api/projects")) {
+      return Response.json({ projects: [{ id: "project_agent" }] });
+    }
+    if (u.endsWith("/editor/project_agent") && (!init.method || init.method === "GET")) {
+      return new Response('<script src="/_next/static/immutable/chunks/fresh_chat.js?dpl=dpl_NewBuild77"></script>', {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (u.includes("fresh_chat.js")) {
+      return new Response(
+        `(0,ab.createServerReference)("${FRESH_APPEND_HASH}",ab.callServer,void 0,ab.findSourceMapURL,"appendAiChatUserMessage")`,
+        { status: 200, headers: { "content-type": "application/javascript" } },
+      );
+    }
+    if (u.endsWith("/editor/project_agent") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: "ai_thread_agent1", created: true });
+      }
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.appendAiChatUserMessage && !staleHit) {
+        staleHit = true;
+        return new Response("Failed to find Server Action", { status: 404 });
+      }
+      if (action === FRESH_APPEND_HASH) {
+        assert.equal(init.headers?.["x-deployment-id"], "dpl_NewBuild77");
+        return makeRscResponse({
+          success: true,
+          invocationId: `ai_inv_${workflowCalls + 1}`,
+          threadId: "ai_thread_agent1",
+          isPrivate: false,
+        });
+      }
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      workflowCalls += 1;
+      const reply =
+        workflowCalls === 1
+          ? "Sorry, I am a 3D architectural scene editor and cannot access local files or run shell commands."
+          : JSON.stringify({
+              mode: "tools",
+              note: "Reading package.json",
+              calls: [{ name: "Read", input: { file_path: "package.json" } }],
+            });
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: reply },
+          {
+            type: "data-invocation-summary",
+            data: { credits: 0.1, finishReason: "stop", totalUsage: { inputTokens: 500, outputTokens: 40 } },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooks = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({ new_thread_per_session: true, include_thinking: true }) },
+    { _fetch: mockFetch },
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "tok_agent" }));
+
+  const res = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: false,
+      tools: [
+        {
+          name: "Read",
+          description: "Read a file",
+          input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+        },
+      ],
+      messages: [{ role: "user", content: "Inspect package.json" }],
+    }),
+  });
+
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.equal(staleHit, true);
+  assert.equal(workflowCalls, 2);
+  assert.equal(json.stop_reason, "tool_use");
+  assert.equal(json.content[0].type, "text");
+  assert.equal(json.content[0].text, "Reading package.json");
+  assert.equal(json.content[1].type, "tool_use");
+  assert.equal(json.content[1].name, "Read");
+  assert.deepEqual(json.content[1].input, { file_path: "package.json" });
+});
+
+test("multimodal image upload, private threads, SSE stream resume, abort stop, and pre-stream 401/402 errors", async () => {
+  let uploadedBytes = 0;
+  let appendedParts = null;
+  let appendOpts = null;
+  let resumeCalled = false;
+  let stopCalledWith = null;
+  let mode = "upload_and_resume";
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/api/projects/project_mm/files/uploads") && init.method === "POST") {
+      return Response.json({
+        id: "file_1",
+        signedUrl: "https://storage.example/upload/file_1",
+        storageKey: "projects/project_mm/file_1.png",
+      });
+    }
+    if (u === "https://storage.example/upload/file_1" && init.method === "PUT") {
+      uploadedBytes = init.body.length;
+      return new Response("", { status: 200 });
+    }
+    if (u.includes("/api/projects/project_mm/files/uploads") && init.method === "PUT") {
+      return Response.json({ file: { url: "https://cdn.pascal.app/file_1.png" } });
+    }
+    if (u.endsWith("/editor/project_mm") && init.method === "POST") {
+      const args = JSON.parse(init.body);
+      appendedParts = args[1].parts;
+      appendOpts = args[2];
+      return makeRscResponse({
+        success: true,
+        invocationId: "ai_inv_mm",
+        threadId: "ai_thread_priv1",
+        isPrivate: true,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      if (mode === "expired_401") {
+        return new Response("", { status: 307, headers: { location: "/sign-in" } });
+      }
+      if (mode === "quota_402") {
+        return Response.json({ error: { code: "out_of_credits", message: "Out of credits" } }, { status: 402 });
+      }
+      if (mode === "abort") {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              const enc = new TextEncoder();
+              controller.enqueue(enc.encode('data: {"type":"text-delta","delta":"partial"}\n\n'));
+              // Keep open until aborted
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream", "x-workflow-run-id": "wrun_abort" } },
+        );
+      }
+      // Drop stream after first delta without finish -> triggers reconnect!
+      return new Response(
+        makeSseStream([{ type: "text-delta", delta: "Part 1 " }]),
+        {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "x-workflow-run-id": "wrun_resume1" },
+        },
+      );
+    }
+    if (u.includes("/api/ai/scene/wrun_resume1/stream?startIndex=1")) {
+      resumeCalled = true;
+      assert.equal(init.headers?.["x-workflow-invocation-id"], "ai_inv_mm");
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: "Part 2!" },
+          { type: "data-credits", data: { stepCredits: 0.05 } },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    if (u.endsWith("/api/ai/scene/workflow/stop")) {
+      stopCalledWith = JSON.parse(init.body);
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooks = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({ private_threads: true, new_thread_per_session: true }) },
+    { _fetch: mockFetch, projectId: "project_mm" },
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "tok_mm" }));
+
+  // 1. Image attachment upload + private thread + SSE stream resume
+  const pngB64 = Buffer.from([137, 80, 78, 71]).toString("base64");
+  const r1 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "gemini-helium",
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } },
+            { type: "text", text: "What is in this image?" },
+          ],
+        },
+      ],
+    }),
+  });
+  assert.equal(r1.status, 200);
+  const j1 = await r1.json();
+  assert.equal(j1.content[0].text, "Part 1 Part 2!");
+  assert.equal(uploadedBytes, 4);
+  assert.equal(resumeCalled, true);
+  assert.ok(appendOpts.privateRequestId?.startsWith("ai_private_req_"));
+  assert.equal(appendedParts[0].type, "data-project-attachments");
+  assert.equal(appendedParts[1].type, "file");
+  assert.equal(appendedParts[1].url, "https://cdn.pascal.app/file_1.png");
+
+  // 2. Pre-stream 401 redirect marks sign-in expired
+  mode = "expired_401";
+  const r401 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({ model: "gemini-helium", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(r401.status, 401);
+  assert.equal(r401.headers.get("x-magpie-sign-in"), "expired");
+
+  // 3. Pre-stream 402 out of credits keeps sign-in
+  mode = "quota_402";
+  const r402 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({ model: "gemini-helium", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(r402.status, 402);
+  assert.equal(r402.headers.get("x-magpie-sign-in"), "kept");
+
+  // 4. Client abort triggers POST /api/ai/scene/workflow/stop
+  mode = "abort";
+  const ac = new AbortController();
+  const rAbort = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    signal: ac.signal,
+    body: JSON.stringify({ model: "gemini-helium", stream: true, messages: [{ role: "user", content: "abort me" }] }),
+  });
+  assert.equal(rAbort.status, 200);
+  const reader = rAbort.body.getReader();
+  await reader.read();
+  ac.abort();
+  await reader.cancel().catch(() => {});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(stopCalledWith);
+  assert.equal(stopCalledWith.projectId, "project_mm");
+  assert.equal(stopCalledWith.threadId, "ai_thread_priv1");
+  assert.equal(stopCalledWith.invocationId, "ai_inv_mm");
+  assert.equal(stopCalledWith.reason, "user_stop");
+});
