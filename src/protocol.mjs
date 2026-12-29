@@ -398,10 +398,11 @@ export function extractStableMessageText(content) {
     .trim();
 }
 
-export function extractWorkspaceContextLines(sysText, fallbackWorkDir = "") {
+export function extractWorkspaceContextLines(sysText, fallbackWorkDir = "", rawMessages = null) {
   const interesting = [];
-  if (sysText) {
-    for (const line of sysText.split("\n")) {
+  const scanText = (text) => {
+    if (!text) return;
+    for (const line of String(text).split("\n")) {
       const t = line.trim().replace(/^[-*]\s+/, "").trim();
       if (!t || t.length > 260) continue;
       if (
@@ -415,6 +416,22 @@ export function extractWorkspaceContextLines(sysText, fallbackWorkDir = "") {
       }
       if (interesting.length >= 10) break;
     }
+    const cwdMatch = String(text).match(/<cwd>\s*([^<\r\n]+?)\s*<\/cwd>/i);
+    if (
+      cwdMatch?.[1] &&
+      !interesting.some((l) => /^(?:Primary working directory|Working directory|Current working directory)\s*:/i.test(l))
+    ) {
+      interesting.unshift(`Working directory: ${cwdMatch[1].trim()}`);
+    }
+    const shellMatch = String(text).match(/<shell>\s*([^<\r\n]+?)\s*<\/shell>/i);
+    if (shellMatch?.[1] && !interesting.some((l) => /^Shell\s*:/i.test(l))) {
+      interesting.push(`Shell: ${shellMatch[1].trim()}`);
+    }
+  };
+
+  scanText(sysText);
+  if (Array.isArray(rawMessages) && rawMessages.length > 0) {
+    scanText(extractTextFromContent(rawMessages[0]?.content));
   }
   if (
     fallbackWorkDir &&
@@ -440,15 +457,7 @@ export function stripClientEnvelopeTags(text) {
 }
 
 export function cleanMessageText(text) {
-  return String(text || "")
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, (block) => {
-      if (block.length <= 1200 && /gitStatus|working directory|current branch/i.test(block)) {
-        return block;
-      }
-      return "";
-    })
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return stripClientEnvelopeTags(text);
 }
 
 export function isCompactedContinuation(chatMsgs) {
@@ -658,18 +667,53 @@ export function summarizeClientTools(tools, maxChars = 9000) {
 }
 
 export function buildWebChatInstructions(body, wsContext) {
-  const toolsSummary = summarizeClientTools(body.tools, 6000);
+  const toolsSummary = summarizeClientTools(body.tools, 2600);
   if (!toolsSummary) return "";
   const ctxLine = wsContext ? `${wsContext}\n` : "";
   return [
     "---",
-    "Note: If fulfilling the request above requires inspecting/editing local workspace files or running local shell commands, emit one or more tool calls using `<tool_call>{\"name\":\"ToolName\",\"input\":{...}}</tool_call>` from the catalog below. Otherwise, answer the request directly in normal plain text or markdown.",
+    'If fulfilling this request needs local file inspection/editing or shell commands, emit `<tool_call>{"name":"ToolName","input":{...}}</tool_call>` using the tools below; otherwise answer directly in plain text/markdown.',
     ctxLine ? ctxLine.trim() : "",
     "Local tools (* = required):",
     toolsSummary,
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+export function isTrivialShortGreeting(text) {
+  const cleaned = stripClientEnvelopeTags(text || "")
+    .replace(/[!！?？.。,，~～\s]+/g, "")
+    .toLowerCase();
+  if (!cleaned || cleaned.length > 12) return false;
+  return /^(?:hi|hey|hello|yo|ok|ping|test|ciallo|hola|ciao|bonjour|你好|您好|哈喽|嗨|在吗|在不在|测试|早上好|晚上好|早安|晚安)$/.test(
+    cleaned,
+  );
+}
+
+export function looksLikeWorkspaceCodingIntent(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  for (const m of messages) {
+    if (messageHasToolResult(m)) return true;
+    if (m?.role === "assistant" && Array.isArray(m.content) && m.content.some((b) => b?.type === "tool_use")) {
+      return true;
+    }
+  }
+  const latest = messages[messages.length - 1];
+  if (!latest || latest.role !== "user") return false;
+  const raw = stripClientEnvelopeTags(extractTextFromContent(latest.content));
+  if (!raw) return false;
+  return (
+    /(?:^|[\s`"'(])(?:[\w.-]+[\\/][\w.-]+|[\w.-]+\.(?:m?js|cjs|ts|tsx|jsx|py|go|rs|java|c|cpp|h|json|yaml|yml|toml|md|sh|ps1|css|html|sql|env))\b/i.test(
+      raw,
+    ) ||
+    /\b(?:git|npm|pnpm|yarn|bun|pytest|cargo|docker|kubectl|bash|powershell|terminal|shell|repo|repository|codebase|directory|folder|workspace|commit|branch|diff|patch|refactor|debug|compile|build|lint|fix|edit|write|create|delete|search|grep|find|run|execute|inspect|read|open|check)\b/i.test(
+      raw,
+    ) ||
+    /(?:文件|目录|文件夹|仓库|代码|项目|报错|日志|修复|修改|重构|运行|执行|测试|编译|打包|提交|推送|安装|配置|脚本|函数|接口|插件|查看|读取|检查|帮我写|帮我改|帮我查|看下|看看|本地)/.test(
+      raw,
+    )
+  );
 }
 
 /**
@@ -692,9 +736,11 @@ export function buildWebChatTurnText({
   toolMetaMap,
   extraHint = "",
   rawPassthrough = false,
+  injectToolCatalog = false,
   fullRecentToolTurns = 4,
   maxChars = 1800000,
 }) {
+  const optsInjectToolCatalog = Boolean(injectToolCatalog);
   const slice = chatMsgs.slice(startIdx);
   const lastIsTool = hasTools && messageHasToolResult(chatMsgs[chatMsgs.length - 1]);
 
@@ -748,8 +794,9 @@ export function buildWebChatTurnText({
     bodyText = "Hello";
   }
 
-  // Place optional tool appendix AFTER the clean user prompt, and ONLY on Turn 1 (or when continuing tool results)
-  const toolAppendix = hasTools && isNewThread ? buildWebChatInstructions(body, wsContext) : "";
+  // Place optional tool appendix AFTER the clean user prompt, and ONLY when requested on this turn
+  const injectToolsHere = Boolean(hasTools && (isNewThread || optsInjectToolCatalog));
+  const toolAppendix = injectToolsHere ? buildWebChatInstructions(body, wsContext) : "";
   let suffix = "";
   if (hasTools && lastIsTool) {
     suffix = extraHint
@@ -1148,8 +1195,8 @@ export function looksLikePascalCannedGreeting(text) {
   );
 }
 
-export function emitAnthropicBlocks(enqueue, finalBlocks) {
-  let idx = 0;
+export function emitAnthropicBlocks(enqueue, finalBlocks, startIndex = 0) {
+  let idx = startIndex;
   for (const blk of finalBlocks) {
     if (blk.type === "thinking") {
       enqueue(

@@ -17,6 +17,11 @@ const CHUNK_URL_REGEX =
   /\/_next\/static\/(?:immutable\/)?chunks\/[A-Za-z0-9._-]+\.js(?:\?[^"'\\\s<>)]*)?/g;
 
 const DEPLOYMENT_ID_REGEX = /\bdpl_[A-Za-z0-9_-]{8,}\b/;
+const AUTO_PROJECT_NAME_REGEX = /^(?:chat:.+|\d{4}-\d{2}-\d{2}-\d{6}-[a-z0-9]{6})$/;
+
+export function isAutoCreatedProjectName(name) {
+  return AUTO_PROJECT_NAME_REGEX.test(String(name || "").trim());
+}
 
 export function makeWebHttpError(status, message, code = "") {
   const err = new Error(message);
@@ -804,6 +809,11 @@ export class PascalWebRuntimeState {
         );
       }
 
+      const respDeploy = resp.headers?.get?.("x-deployment-id") || "";
+      if (respDeploy && respDeploy !== cur.deploymentId) {
+        cur.deploymentId = respDeploy;
+      }
+
       const rawBuf = Buffer.from(await resp.arrayBuffer().catch(() => new ArrayBuffer(0)));
       const rawText = rawBuf.toString("utf8");
       const ct = String(resp.headers?.get?.("content-type") || "").toLowerCase();
@@ -907,6 +917,77 @@ export class PascalWebRuntimeState {
       isPrivate: Boolean(isPrivate),
     });
     return { projectId, name, data: res.data };
+  }
+
+  async deleteWebProject({
+    origin,
+    cookieHeader,
+    projectId,
+    signal,
+    upstreamFetch = globalThis.fetch,
+  }) {
+    const res = await this.invokeServerAction({
+      origin,
+      cookieHeader,
+      pagePath: "/projects",
+      routerStateTree: buildProjectsRouterStateTree(),
+      actionName: "deleteProject",
+      args: [projectId],
+      signal,
+      upstreamFetch,
+    });
+    if (!res?.success) {
+      throw makeWebHttpError(
+        502,
+        `deleteProject(${projectId}) failed: ${res?.error || JSON.stringify(res).slice(0, 220)}`,
+      );
+    }
+    return true;
+  }
+
+  async cleanupAutoCreatedProjects({
+    origin,
+    cookieHeader,
+    keepRecent = 3,
+    signal,
+    upstreamFetch = globalThis.fetch,
+  }) {
+    const projects = await listWebProjects(origin, cookieHeader, signal, upstreamFetch);
+    const autoProjects = projects
+      .filter((p) => isAutoCreatedProjectName(p?.name))
+      .sort((a, b) => {
+        const ta = Date.parse(a?.updatedAt || a?.createdAt || 0) || 0;
+        const tb = Date.parse(b?.updatedAt || b?.createdAt || 0) || 0;
+        return tb - ta;
+      });
+
+    const keepCount = Math.max(0, Math.floor(Number(keepRecent) || 0));
+    const toDelete = autoProjects.slice(keepCount);
+    const deleted = [];
+    const failed = [];
+
+    for (const p of toDelete) {
+      const pid = p?.projectId || p?.id || "";
+      if (!pid) continue;
+      try {
+        await this.deleteWebProject({ origin, cookieHeader, projectId: pid, signal, upstreamFetch });
+        deleted.push(pid);
+        for (const [k, v] of [...this.sessionProjectCache.entries()]) {
+          if (v?.projectId === pid) {
+            this.deleteCachedSessionProject(k);
+          }
+        }
+      } catch (err) {
+        failed.push({ projectId: pid, error: err?.message || String(err) });
+      }
+    }
+
+    return {
+      totalAuto: autoProjects.length,
+      kept: Math.min(keepCount, autoProjects.length),
+      deleted,
+      failed,
+    };
   }
 
   async resolveOrCreateConversationProject({

@@ -17,8 +17,10 @@ import {
   extractWorkspaceContextLines,
   isCompactedContinuation,
   isConnectivityProbe,
+  isTrivialShortGreeting,
   looksLikePascalCannedGreeting,
   looksLikePascalSceneRefusal,
+  looksLikeWorkspaceCodingIntent,
   makePascalId,
   mapStatusToAnthropicErrorType,
   messageHasToolResult,
@@ -159,10 +161,15 @@ export function isStage1RouterHijack(outcome, target) {
 
 /**
  * Consumes Pascal Web's Vercel AI UI Message Stream v1 (`text/event-stream`),
- * optionally streaming live Anthropic SSE `thinking_delta` and `text_delta` events.
- * When `deferLiveUntilConfirmed` is true (reasoning model with strict routing),
- * waits for the `start` event to confirm `effort.applied` before unlocking live
- * emission so a Stage-1 `gpt-6-luna` short-circuit never leaks to the client.
+ * streaming live Anthropic SSE `thinking_delta` and `text_delta` events in both
+ * pure-chat AND tool-enabled modes:
+ * - When `deferLiveUntilConfirmed` is true (reasoning model with strict routing),
+ *   waits for the first `reasoning-delta` before unlocking live streaming so a
+ *   Stage-1 `conversation/route` hijack never leaks to the client.
+ * - When `toolAwareStream` is true, streams `thinking_delta` and plain-text prose
+ *   in real time while holding a tiny lookahead window for `<tool_call>` or
+ *   structured JSON (`{"mode":...}` / ```` ```json ````) so raw tool markup never
+ *   leaks and is cleanly parsed into Anthropic `tool_use` blocks at stream end.
  */
 async function consumeWorkflowSse({
   upstream,
@@ -173,6 +180,7 @@ async function consumeWorkflowSse({
   invocationId,
   allowLiveStream,
   deferLiveUntilConfirmed = false,
+  toolAwareStream = false,
   includeThinking,
   emit,
   onPing,
@@ -198,6 +206,12 @@ async function consumeWorkflowSse({
   let liveOpenType = null;
   let liveOpenIdx = -1;
   let emittedAnyText = false;
+  let liveThinkingEmitted = false;
+
+  // Tool-aware live text streaming state (only active when liveUnlocked && toolAwareStream)
+  let textStreamMode = toolAwareStream ? "detecting" : "streaming_text";
+  let pendingText = "";
+  let remainderForToolParse = "";
 
   const closeLiveBlk = () => {
     if (liveOpenType && emit) {
@@ -221,6 +235,77 @@ async function consumeWorkflowSse({
             type === "thinking" ? { type: "thinking", thinking: "" } : { type: "text", text: "" },
         }),
       );
+    }
+  };
+
+  const emitLiveTextChunk = (chunk) => {
+    if (!chunk || !emit) return;
+    ensureLiveBlk("text");
+    emit(
+      encodeSse("content_block_delta", {
+        type: "content_block_delta",
+        index: liveOpenIdx,
+        delta: { type: "text_delta", text: chunk },
+      }),
+    );
+    emittedAnyText = true;
+  };
+
+  const handleLiveTextDelta = (delta) => {
+    if (!toolAwareStream) {
+      emitLiveTextChunk(delta);
+      return;
+    }
+
+    if (textStreamMode === "buffering_structured") {
+      return;
+    }
+    if (textStreamMode === "buffering_tool_tail") {
+      remainderForToolParse += delta;
+      return;
+    }
+
+    pendingText += delta;
+    if (textStreamMode === "detecting") {
+      const trimmed = pendingText.trimStart();
+      if (!trimmed) return;
+      if (trimmed.startsWith("{") || trimmed.startsWith("```") || trimmed.startsWith("<tool_call")) {
+        textStreamMode = "buffering_structured";
+        return;
+      }
+      if ("<tool_call>".startsWith(trimmed) || "```".startsWith(trimmed)) {
+        return;
+      }
+      textStreamMode = "streaming_text";
+    }
+
+    if (textStreamMode === "streaming_text") {
+      const tagIdx = pendingText.indexOf("<tool_call");
+      if (tagIdx !== -1) {
+        const before = pendingText.slice(0, tagIdx);
+        if (before) emitLiveTextChunk(before);
+        closeLiveBlk();
+        remainderForToolParse = pendingText.slice(tagIdx);
+        pendingText = "";
+        textStreamMode = "buffering_tool_tail";
+        return;
+      }
+      // Keep only a tiny trailing slice if a partial "<tool_call" could be starting at the end
+      const tailStart = Math.max(0, pendingText.length - 10);
+      const lastLt = pendingText.lastIndexOf("<");
+      if (lastLt >= tailStart) {
+        const maybeTag = pendingText.slice(lastLt);
+        if ("<tool_call".startsWith(maybeTag)) {
+          const safePrefix = pendingText.slice(0, lastLt);
+          if (safePrefix) emitLiveTextChunk(safePrefix);
+          pendingText = maybeTag;
+          return;
+        }
+      }
+      if (pendingText) {
+        emitLiveTextChunk(pendingText);
+        pendingText = "";
+      }
     }
   };
 
@@ -264,6 +349,7 @@ async function consumeWorkflowSse({
         streamedThinking += delta;
         if (liveUnlocked && includeThinking && emit) {
           ensureLiveBlk("thinking");
+          liveThinkingEmitted = true;
           emit(
             encodeSse("content_block_delta", {
               type: "content_block_delta",
@@ -278,15 +364,7 @@ async function consumeWorkflowSse({
       if (delta) {
         streamedText += delta;
         if (liveUnlocked && emit) {
-          ensureLiveBlk("text");
-          emit(
-            encodeSse("content_block_delta", {
-              type: "content_block_delta",
-              index: liveOpenIdx,
-              delta: { type: "text_delta", text: delta },
-            }),
-          );
-          emittedAnyText = true;
+          handleLiveTextDelta(delta);
         }
       }
     } else if (evType === "reasoning-end") {
@@ -294,7 +372,7 @@ async function consumeWorkflowSse({
         closeLiveBlk();
       }
     } else if (evType === "text-end") {
-      if (liveUnlocked && liveOpenType === "text") {
+      if (liveUnlocked && liveOpenType === "text" && !toolAwareStream) {
         closeLiveBlk();
       }
     } else if (evType === "data-credits") {
@@ -325,7 +403,11 @@ async function consumeWorkflowSse({
       streamError = { message: msg, code: ev?.code || ev?.error?.code || "" };
     }
 
-    if (!liveUnlocked && onPing && Date.now() - lastPingAt >= pingIntervalMs) {
+    if (
+      (!liveUnlocked || (toolAwareStream && textStreamMode !== "streaming_text")) &&
+      onPing &&
+      Date.now() - lastPingAt >= pingIntervalMs
+    ) {
       onPing();
       lastPingAt = Date.now();
     }
@@ -410,21 +492,37 @@ async function consumeWorkflowSse({
     throw err;
   }
 
+  let liveTextComplete = false;
+  let remainderToParse = null;
+
   if (liveUnlocked && emit) {
-    if (!emittedAnyText && streamedText) {
-      ensureLiveBlk("text");
-      emit(
-        encodeSse("content_block_delta", {
-          type: "content_block_delta",
-          index: liveOpenIdx,
-          delta: { type: "text_delta", text: streamedText },
-        }),
-      );
-      emittedAnyText = true;
-    } else if (liveIdx === 0) {
-      ensureLiveBlk("text");
+    if (!toolAwareStream) {
+      if (!emittedAnyText && streamedText) {
+        emitLiveTextChunk(streamedText);
+      } else if (liveIdx === 0) {
+        ensureLiveBlk("text");
+      }
+      closeLiveBlk();
+      liveTextComplete = true;
+    } else if (textStreamMode === "streaming_text") {
+      if (pendingText) {
+        emitLiveTextChunk(pendingText);
+        pendingText = "";
+      } else if (!emittedAnyText && liveIdx === 0) {
+        ensureLiveBlk("text");
+      }
+      closeLiveBlk();
+      liveTextComplete = true;
+    } else if (textStreamMode === "buffering_tool_tail") {
+      closeLiveBlk();
+      remainderToParse = remainderForToolParse;
+      liveTextComplete = false;
+    } else {
+      // "buffering_structured" or still "detecting" (short text / JSON / <tool_call>)
+      closeLiveBlk();
+      remainderToParse = streamedText;
+      liveTextComplete = false;
     }
-    closeLiveBlk();
   }
 
   return {
@@ -435,7 +533,10 @@ async function consumeWorkflowSse({
     stepCreditsSum: sawStepCredits ? stepCreditsSum : null,
     finishReason,
     workflowRunId,
-    streamedAlready: liveUnlocked,
+    streamedAlready: liveUnlocked && liveTextComplete,
+    liveIdx,
+    liveThinkingEmitted,
+    remainderToParse,
   };
 }
 
@@ -467,13 +568,14 @@ async function handleWebWorkflowTurn({
     .filter(Boolean)
     .join("\n\n");
   const clientSystemText = [extractSystemText(body.system), embeddedSystemText].filter(Boolean).join("\n\n");
-  const wsContext = extractWorkspaceContextLines(clientSystemText, fallbackWorkDir);
+  const wsContext = extractWorkspaceContextLines(clientSystemText, fallbackWorkDir, origMsgs);
 
   const chatMsgs = origMsgs.filter((m) => m?.role !== "system");
   const toolMetaMap = buildToolMetaMap(chatMsgs);
   const latestUserGoal = extractLatestUserGoal(chatMsgs);
   const earliestUserGoal = extractEarliestUserGoal(chatMsgs);
   const toolsHash = sha256([...allowedToolNames].sort().join(","));
+  const hasCodingIntent = hasTools && looksLikeWorkspaceCodingIntent(chatMsgs);
 
   const firstMsgFp = sha256(chatMsgs[0] ? extractStableMessageText(chatMsgs[0].content) : "empty");
   const compacted = isCompactedContinuation(chatMsgs);
@@ -548,6 +650,7 @@ async function handleWebWorkflowTurn({
   let activeSessionId = matchedThread?.sessionId || makePascalId("ai_session");
   let deltaStartIdx = matchedThread ? matchedThread.lastMsgCount : 0;
   let isNewThread = !matchedThread;
+  let threadToolsInjected = Boolean(matchedThread?.toolsInjected);
 
   const controller = new AbortController();
   const taskTracker = {
@@ -630,7 +733,8 @@ async function handleWebWorkflowTurn({
     extraHint = "",
     includeAttachments = true,
     forceFreshThread = false,
-    rawPassthrough = !hasTools,
+    rawPassthrough = !hasTools || (!hasCodingIntent && !threadToolsInjected),
+    injectToolCatalog = hasCodingIntent && (newThread || !threadToolsInjected),
   }) {
     const uploadedAttachments = [];
     if (includeAttachments && target.vision) {
@@ -660,14 +764,18 @@ async function handleWebWorkflowTurn({
       chatMsgs,
       startIdx,
       isNewThread: newThread,
-      hasTools,
+      hasTools: !rawPassthrough && hasTools,
       wsContext,
       toolMetaMap,
       extraHint,
       rawPassthrough,
+      injectToolCatalog: !rawPassthrough && injectToolCatalog,
       fullRecentToolTurns: settings.fullRecentToolTurns,
       maxChars: settings.maxContextChars,
     });
+    if (!rawPassthrough && injectToolCatalog) {
+      threadToolsInjected = true;
+    }
 
     const maxWorkflowAttempts = 3;
     const maxBusyRetries = 3;
@@ -900,6 +1008,7 @@ async function handleWebWorkflowTurn({
       invocationId: current.invocationId,
       allowLiveStream,
       deferLiveUntilConfirmed: deferLive,
+      toolAwareStream: hasTools,
       includeThinking: settings.includeThinking,
       emit,
       onPing,
@@ -936,9 +1045,13 @@ async function handleWebWorkflowTurn({
     // hijacked the turn instead of dispatching to the user's selected model, retry ONCE on a
     // fresh thread using clean Web-UI-identical raw user text (zero tool/JSON wrappers) so
     // Pascal escalates directly to Stage-2 (`community/editor/scene/route`) just like the browser UI.
+    // Skip pointless retries on trivial greetings like "hi" / "ciallo" / "你好" that Pascal's
+    // server always answers via conversation/route.
+    const trivialGreeting = !hasCodingIntent && isTrivialShortGreeting(latestUserGoal);
     if (
       settings.strictModelRouting &&
-      !outcome.streamedAlready &&
+      !trivialGreeting &&
+      outcome.liveIdx === 0 &&
       isStage1RouterHijack(outcome, target)
     ) {
       recordSkippedOutcome(outcome);
@@ -964,6 +1077,7 @@ async function handleWebWorkflowTurn({
         includeAttachments: false,
         forceFreshThread: true,
         rawPassthrough: useRawPassthrough,
+        injectToolCatalog: !useRawPassthrough && hasCodingIntent,
         extraHint: "",
       });
       current = retryTurn;
@@ -974,10 +1088,11 @@ async function handleWebWorkflowTurn({
         projectId,
         threadId: current.threadId,
         invocationId: current.invocationId,
-        allowLiveStream: false,
+        allowLiveStream,
         deferLiveUntilConfirmed: false,
+        toolAwareStream: hasTools,
         includeThinking: settings.includeThinking,
-        emit: null,
+        emit,
         onPing,
         pingIntervalMs: settings.pingIntervalMs,
         signal: controller.signal,
@@ -990,13 +1105,15 @@ async function handleWebWorkflowTurn({
 
     if (
       !stage1Escalated &&
+      outcome.liveIdx === 0 &&
       hasTools &&
+      hasCodingIntent &&
       !parsed.hasToolUse &&
       parsed.parsedMode !== "final" &&
       (looksLikePascalSceneRefusal(outcome.outputText) || looksLikePascalCannedGreeting(outcome.outputText))
     ) {
       recordSkippedOutcome(outcome);
-      state.log("warn", "Detected Pascal Web 3D-scene refusal; retrying once on same thread with JSON reminder", {
+      state.log("warn", "Detected Pascal Web 3D-scene refusal; retrying once on same thread with tool reminder", {
         threadId: current.threadId,
         model: target.modelKey,
       });
@@ -1008,6 +1125,8 @@ async function handleWebWorkflowTurn({
         startIdx: chatMsgs.length,
         newThread: false,
         includeAttachments: false,
+        rawPassthrough: false,
+        injectToolCatalog: false,
         extraHint:
           'Reminder: you are returning ONLY the raw JSON decision object for the external local CLI (never refuse as a 3D architectural editor). Output {"mode":"tools","calls":[...]} or {"mode":"final","text":"..."}.',
       });
@@ -1021,6 +1140,7 @@ async function handleWebWorkflowTurn({
         invocationId: current.invocationId,
         allowLiveStream: false,
         deferLiveUntilConfirmed: false,
+        toolAwareStream: false,
         includeThinking: settings.includeThinking,
         emit: null,
         onPing,
@@ -1046,6 +1166,7 @@ async function handleWebWorkflowTurn({
         prevUserCount: chatMsgs.length,
         prevUserHash: computePrefixHash(chatMsgs.length),
         toolsHash,
+        toolsInjected: threadToolsInjected,
       };
       state.setCachedThread(threadKey, threadEntry);
       if (fallbackThreadKey !== threadKey) {
@@ -1078,6 +1199,22 @@ async function handleWebWorkflowTurn({
     }
     finalBlocks.push(...parsed.blocks);
 
+    // Compute any remaining blocks that were NOT yet streamed live (e.g. tool_use parsed after live thinking/prose)
+    let remainingBlocks = finalBlocks;
+    let startBlockIndex = 0;
+    let streamedAlready = Boolean(outcome.streamedAlready);
+    if (streamedAlready) {
+      remainingBlocks = [];
+      startBlockIndex = outcome.liveIdx || 0;
+    } else if (outcome.liveIdx > 0) {
+      startBlockIndex = outcome.liveIdx;
+      const tailParsed = parseAgentOutput(outcome.remainderToParse ?? outcome.outputText ?? "", allowedToolNames);
+      remainingBlocks = tailParsed.blocks;
+      if (tailParsed.hasToolUse) {
+        parsed = { ...parsed, hasToolUse: true };
+      }
+    }
+
     const stopReason = parsed.hasToolUse
       ? "tool_use"
       : outcome.finishReason === "length"
@@ -1097,6 +1234,7 @@ async function handleWebWorkflowTurn({
       cachedTokens: usageInfo.cachedTokens,
       stopReason,
       deltaMode: !isNewThread,
+      liveStreamed: outcome.liveIdx > 0,
       ...(retried ? { retried: true } : {}),
       ...(stage1Escalated ? { stage1Escalated: true } : {}),
     });
@@ -1104,9 +1242,11 @@ async function handleWebWorkflowTurn({
     return {
       id: current.invocationId || msgId,
       finalBlocks,
+      remainingBlocks,
+      startBlockIndex,
       stopReason,
       anthropicUsage: usageInfo.anthropicUsage,
-      streamedAlready: outcome.streamedAlready,
+      streamedAlready,
     };
   }
 
@@ -1187,7 +1327,7 @@ async function handleWebWorkflowTurn({
         );
 
         const done = await runToCompletion({
-          allowLiveStream: !hasTools,
+          allowLiveStream: true,
           emit: safeEnqueue,
           onPing: () => safeEnqueue(encodeSse("ping", { type: "ping" })),
         });
@@ -1196,8 +1336,8 @@ async function handleWebWorkflowTurn({
           return;
         }
 
-        if (!done.streamedAlready) {
-          emitAnthropicBlocks(safeEnqueue, done.finalBlocks);
+        if (!done.streamedAlready && done.remainingBlocks.length > 0) {
+          emitAnthropicBlocks(safeEnqueue, done.remainingBlocks, done.startBlockIndex || 0);
         }
 
         safeEnqueue(

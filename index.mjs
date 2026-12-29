@@ -25,13 +25,16 @@ import {
   extractWorkflowUsage,
   extractWorkspaceSlug,
   isConnectivityProbe,
+  isTrivialShortGreeting,
   looksLikePascalCannedGreeting,
   looksLikePascalSceneRefusal,
+  looksLikeWorkspaceCodingIntent,
   makePascalId,
   makeSceneNodeId,
   normalizeCookieHeader,
   parseAgentOutput,
   sha256,
+  stripClientEnvelopeTags,
   summarizeClientTools,
   tryParseJsonDecision,
 } from "./src/protocol.mjs";
@@ -44,6 +47,7 @@ import {
   extractServerReferencesFromJs,
   getWebCredits,
   getWebSession,
+  isAutoCreatedProjectName,
   listWebAiModels,
   listWebProjects,
   parseRscActionResponse,
@@ -260,7 +264,7 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
     auth: {
       provider: PROVIDER,
       keysUrl: EDITOR_URL,
-      maxConcurrency: 4,
+      maxConcurrency: 8,
       options: [
         {
           key: "project_per_conversation",
@@ -473,6 +477,16 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
                 labels: { zh: "解除项目占用（停止进行中的对话）" },
               },
               {
+                id: "cleanup-projects",
+                label: "Clean up old auto-created projects (keep 3)",
+                labels: { zh: "清理自动创建的旧对话项目（保留最近 3 个）" },
+                confirm:
+                  "Delete older auto-created Pascal chat projects (keeping the 3 most recent; manual projects are never touched)?",
+                confirms: {
+                  zh: "确认删除较早自动创建的对话项目？（保留最近 3 个，绝不会删除你手动创建的 3D 项目）",
+                },
+              },
+              {
                 id: "refresh-actions",
                 label: "Refresh web action hashes",
                 labels: { zh: "刷新网页 Action 哈希" },
@@ -659,6 +673,21 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
             },
           };
         }
+        if (id === "cleanup-projects") {
+          const res = await state.cleanupAutoCreatedProjects({
+            origin: settings.origin,
+            cookieHeader,
+            keepRecent: 3,
+            signal: AbortSignal.timeout(30000),
+            upstreamFetch,
+          });
+          return {
+            message: `Deleted ${res.deleted.length} old auto-created project(s) (kept ${res.kept})`,
+            messages: {
+              zh: `已清理 ${res.deleted.length} 个旧的自动对话项目（保留最近 ${res.kept} 个）`,
+            },
+          };
+        }
         if (id === "reset-credits") {
           ledger.resetAccount(sha256(cookieHeader));
           return {
@@ -770,8 +799,12 @@ export const _internal = {
   extractUploadableAttachments,
   extractWorkflowUsage,
   isConnectivityProbe,
+  isTrivialShortGreeting,
   looksLikePascalCannedGreeting,
   looksLikePascalSceneRefusal,
+  looksLikeWorkspaceCodingIntent,
+  isAutoCreatedProjectName,
+  stripClientEnvelopeTags,
   parseAgentOutput,
   sha256,
   summarizeClientTools,

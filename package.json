@@ -1,6 +1,6 @@
 {
   "name": "magpie-pascal-web",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Magpie & OpenCode provider plugin that connects directly to Pascal Editor web chat (editor.pascal.app) via browser session cookie (no API key required)",
   "type": "module",
   "main": "./opencode.mjs",
@@ -46,7 +46,7 @@
   "magpie": {
     "name": "Pascal Web",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzBmMTcyYSIvPjxwYXRoIGQ9Ik05IDIzVjloNy41YTUgNSAwIDAgMSAwIDEwSDEzdjRIOXptNC04aDMuNWExLjUgMS41IDAgMCAwIDAtM0gxM3YzeiIgZmlsbD0iIzM4YmRmOCIvPjxjaXJjbGUgY3g9IjIzLjUiIGN5PSIyMS41IiByPSIzLjUiIGZpbGw9IiMyMmM1NWUiLz48L3N2Zz4=",
-    "maxConcurrency": 4,
+    "maxConcurrency": 8,
     "summary": {
       "en": "Use Pascal Editor web chat (editor.pascal.app) directly in Magpie via session cookie — supports free daily credits, real-time streaming, and all 20+ models.",
       "zh": "通过网页登录 Cookie 直接在 Magpie 中使用 Pascal Editor 网页端对话（支持免费每日积分、实时流式输出及全部 20+ 模型，无需 API Key）。"

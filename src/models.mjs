@@ -1,5 +1,5 @@
 export const PROVIDER = "pascal-web";
-export const PLUGIN_VERSION = "0.2.3";
+export const PLUGIN_VERSION = "0.3.0";
 export const DEFAULT_ORIGIN = "https://editor.pascal.app";
 export const ANTHROPIC_NPM = "@ai-sdk/anthropic";
 
@@ -478,11 +478,14 @@ export function clampEffortForModel(requestedEffort, spec) {
     if (levels.includes("high")) return "high";
     return levels[levels.length - 1];
   }
-  if (raw === "max") {
+  if (raw === "max" || raw === "persistent") {
     if (levels.includes("max")) return "max";
     if (levels.includes("xhigh")) return "xhigh";
     if (levels.includes("high")) return "high";
     return levels[levels.length - 1];
+  }
+  if (raw === "auto") {
+    return spec.defaultEffort || levels[0];
   }
 
   return spec.defaultEffort || levels[0];

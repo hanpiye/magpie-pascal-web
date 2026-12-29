@@ -151,6 +151,22 @@ test("cookie normalization, model/effort resolution, RSC parsing, and JS action 
     modelKey: "claude-opus-5-6",
     vision: true,
   });
+  assert.deepEqual(_internal.resolveTargetWorkflow("pascal-web/claude-opus-5-6", {}, "persistent"), {
+    engine: "model",
+    modelId: "claude-opus-5-6",
+    architectEffort: undefined,
+    effort: "max",
+    modelKey: "claude-opus-5-6",
+    vision: true,
+  });
+  assert.deepEqual(_internal.resolveTargetWorkflow("gemini-4-neon", {}, "persistent"), {
+    engine: "model",
+    modelId: "gemini-4-neon",
+    architectEffort: undefined,
+    effort: "high",
+    modelKey: "gemini-4-neon",
+    vision: true,
+  });
   assert.deepEqual(_internal.resolveTargetWorkflow("gemini-helium", {}, "xhigh"), {
     engine: "model",
     modelId: "gemini-helium",
@@ -1276,10 +1292,221 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
   assert.equal(createProjectCalls, 1);
   assert.equal(workflowCalls, 2);
   assert.equal(finalText, "217, 43, 308, 19, 122");
-  // Attempt 1 puts user message first + optional tool_call note; Attempt 2 sends 100% raw clean prompt!
-  assert.ok(appendedTexts[0].includes("Give 302 integers from 1 to 355."));
-  assert.ok(appendedTexts[0].includes("<tool_call>"));
+  // Attempt 1 already stripped <environment_context> & skipped tool appendix on pure non-coding prompt;
+  // Stage-1 retry also sent 100% raw clean prompt!
+  assert.equal(appendedTexts[0], "Give 302 integers from 1 to 355.");
   assert.equal(appendedTexts[1], "Give 302 integers from 1 to 355.");
+  assert.equal(appendedTexts[0].includes("environment_context"), false);
+  assert.equal(appendedTexts[0].includes("<tool_call>"), false);
+});
+
+test("v0.3.0: strips <environment_context> globally, streams live in tool mode without leaking <tool_call>, skips greeting retry, and cleans up old auto projects", async () => {
+  const appendedTexts = [];
+  const deletedIds = [];
+  let mode = "mid_stream_tool";
+  let greetingWorkflowCalls = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/api/projects") && (!init.method || init.method === "GET")) {
+      return Response.json({
+        projects: [
+          { id: "project_manual_house", name: "My 3D Dream Villa", updatedAt: "2026-12-01T00:00:00Z" },
+          { id: "project_auto_newest", name: "2026-12-29-211500-aaa111", updatedAt: "2026-12-29T21:15:00Z" },
+          { id: "project_auto_2", name: "2026-12-29-211000-bbb222", updatedAt: "2026-12-29T21:10:00Z" },
+          { id: "project_auto_3", name: "2026-12-29-210500-ccc333", updatedAt: "2026-12-29T21:05:00Z" },
+          { id: "project_auto_old_1", name: "2026-12-29-180000-ddd444", updatedAt: "2026-12-29T18:00:00Z" },
+          { id: "project_auto_old_2", name: "chat:legacy-session", updatedAt: "2026-12-29T17:00:00Z" },
+        ],
+      });
+    }
+    if (u.endsWith("/projects") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.deleteProject) {
+        const [pid] = JSON.parse(init.body);
+        deletedIds.push(pid);
+        return makeRscResponse({ success: true });
+      }
+    }
+    if (u.endsWith("/editor/project_v3") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: "ai_thread_v3", created: true });
+      }
+      const args = JSON.parse(init.body);
+      appendedTexts.push(args[1].parts[0].text);
+      return makeRscResponse({
+        success: true,
+        invocationId: `ai_inv_v3_${appendedTexts.length}`,
+        threadId: args[2]?.threadId || "ai_thread_v3",
+        isPrivate: false,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      if (mode === "mid_stream_tool") {
+        return new Response(
+          makeSseStream([
+            { type: "reasoning-delta", delta: "Need to inspect package.json" },
+            { type: "reasoning-end" },
+            { type: "text-delta", delta: "I will read package.json now.\n<tool_" },
+            { type: "text-delta", delta: 'call>{"name":"Read","input":{"file_path":"package.json"}}</tool_call>' },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 0.5,
+                finishReason: "stop",
+                model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+                promptKey: "community/editor/scene/route",
+                totalUsage: { inputTokens: 25000, outputTokens: 80 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      if (mode === "structured_json_after_thinking") {
+        return new Response(
+          makeSseStream([
+            { type: "reasoning-delta", delta: "Planning structured JSON call" },
+            { type: "reasoning-end" },
+            {
+              type: "text-delta",
+              delta: '{"mode":"tools","note":"Running tests","calls":[{"name":"Read","input":{"file_path":"a.js"}}]}',
+            },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 0.5,
+                finishReason: "stop",
+                model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+                promptKey: "community/editor/scene/route",
+                totalUsage: { inputTokens: 25000, outputTokens: 60 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      if (mode === "greeting") {
+        greetingWorkflowCalls += 1;
+        return new Response(
+          makeSseStream([
+            { type: "text-delta", delta: "Ciallo!" },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 0.001,
+                finishReason: "stop",
+                model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+                promptKey: "community/editor/conversation/route",
+                totalUsage: { inputTokens: 210, outputTokens: 10 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooks = await PascalWebAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        new_thread_per_session: true,
+        tool_bridge: true,
+        strict_model_routing: true,
+        include_thinking: true,
+      }),
+    },
+    { _fetch: mockFetch, projectId: "project_v3" },
+  );
+  const authObj = { type: "api", key: "tok_v3" };
+  const loaded = await hooks.auth.loader(async () => authObj);
+
+  // 1. Coding prompt with <environment_context> (including .aws path!): XML stripped, clean Working directory kept, live thinking + prose + split <tool_call> -> tool_use!
+  const r1 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      tools: [{ name: "Read", description: "Read a file", input_schema: { type: "object" } }],
+      messages: [
+        {
+          role: "user",
+          content:
+            "<environment_context><cwd>D:\\Desktop\\speed</cwd><shell>powershell</shell><path>D:\\Desktop\\speed\\.aws</path></environment_context>\n\nPlease inspect package.json",
+        },
+      ],
+    }),
+  });
+  assert.equal(r1.status, 200);
+  const evs1 = await parseAnthropicSse(r1);
+  // Ensure <environment_context> and .aws were NEVER leaked to Pascal, while Working directory & lean tool catalog were included
+  assert.equal(appendedTexts[0].includes("environment_context"), false);
+  assert.equal(appendedTexts[0].includes(".aws"), false);
+  assert.ok(appendedTexts[0].startsWith("Please inspect package.json"));
+  assert.ok(appendedTexts[0].includes("Working directory: D:\\Desktop\\speed"));
+  assert.ok(appendedTexts[0].includes("<tool_call>"));
+
+  const starts1 = evs1.filter((e) => e.event === "content_block_start").map((e) => [e.data.index, e.data.content_block.type]);
+  assert.deepEqual(starts1, [
+    [0, "thinking"],
+    [1, "text"],
+    [2, "tool_use"],
+  ]);
+  const text1 = evs1
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  assert.equal(text1.includes("<tool_call"), false);
+  assert.equal(text1.trim(), "I will read package.json now.");
+  assert.equal(evs1.find((e) => e.event === "message_delta").data.delta.stop_reason, "tool_use");
+
+  // 2. Structured JSON after live thinking -> thinking at 0 (not duplicated!), text at 1, tool_use at 2
+  mode = "structured_json_after_thinking";
+  const r2 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      tools: [{ name: "Read", description: "Read a file", input_schema: { type: "object" } }],
+      messages: [{ role: "user", content: "Inspect a.js" }],
+    }),
+  });
+  const evs2 = await parseAnthropicSse(r2);
+  const starts2 = evs2.filter((e) => e.event === "content_block_start").map((e) => [e.data.index, e.data.content_block.type]);
+  assert.deepEqual(starts2, [
+    [0, "thinking"],
+    [1, "text"],
+    [2, "tool_use"],
+  ]);
+
+  // 3. Trivial short greeting ("ciallo") skips wasteful Stage-1 retry (1 call instead of 2)
+  mode = "greeting";
+  const r3 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      tools: [{ name: "Read", description: "Read a file", input_schema: { type: "object" } }],
+      messages: [{ role: "user", content: "ciallo" }],
+    }),
+  });
+  assert.equal(r3.status, 200);
+  await r3.text();
+  assert.equal(greetingWorkflowCalls, 1);
+
+  // 4. cleanup-projects card action deletes only old auto projects, keeping 3 newest + manual 3D project
+  const cleanupRes = await hooks.auth.action(async () => authObj, null, { id: "cleanup-projects" });
+  assert.match(cleanupRes.message, /Deleted 2 old auto-created project/);
+  assert.deepEqual(deletedIds, ["project_auto_old_1", "project_auto_old_2"]);
 });
 
 test("500 on /api/ai/scene/workflow mints a fresh invocationId instead of reusing dead one (avoiding 409) and 409 maps to overloaded_error", async () => {

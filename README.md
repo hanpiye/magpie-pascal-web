@@ -21,10 +21,11 @@
 
 ## 核心特性
 
-- **原生网页端 Workflow 流式通道**：直接走 `editor.pascal.app` 网页聊天接口（`appendAiChatUserMessage` + `POST /api/ai/scene/workflow`），原生消费 Vercel AI UI Message Stream (`v1`)，实时输出 `thinking_delta` 与 `text_delta`，支持全部 20+ 模型与 4 档 Architect。
+- **原生网页端全模式实时流式通道**：直接走 `editor.pascal.app` 网页聊天接口（`appendAiChatUserMessage` + `POST /api/ai/scene/workflow`），即使在 Codex / Claude Code 等带工具模式下也能实时流式输出 `thinking_delta` 与 `text_delta`（内置 `<tool_call>` 前瞻检测，消除黑屏等待且零标签泄漏），支持全部 25 个模型与 4 档 Architect。
+- **纯净原文 + 本地隐私保护**：自动剥离 Codex / Claude Code 注入消息里的 `<environment_context>`、`<permissions instructions>`、`<system-reminder>` 等内置 XML 块，既不污染网页端标题与气泡，也不会把本地 `.aws` / `.codex` 等路径传给 Pascal；非编程提问按需跳过工具目录直发干净原话。
 - **支持免费每日积分 & 真实余额显示**：无需付费 API Key 即可使用 Free 账号的每日 150 免费积分（以及 Starter / Pro / Max 套餐额度）；Magpie 用量卡片实时展示账号邮箱、套餐剩余积分、每日免费额度、总余额与会话过期时间。
 - **Server Action 哈希自动发现与自愈**：内置当前 Next.js Server Action 哈希；当 `editor.pascal.app` 发版导致哈希变化时，插件会自动从实时页面脚本抓取最新哈希与 `x-deployment-id` 并无缝重试。
-- **每对话自动独立项目 & 增量续传**：默认每个新对话自动在 `editor.pascal.app` 上创建一个以 `年份-日期-时间-随机代码`（如 `2026-12-29-173245-a9f3k2`）命名的私有 Pascal 项目并持久化映射，同对话多轮自动复用该项目与增量线程，多窗口并发彻底告别 `AI_BUSY` 锁冲突。
+- **每对话自动独立项目 & 一键清理**：默认每个新对话自动在 `editor.pascal.app` 上创建一个以 `年份-日期-时间-随机代码`（如 `2026-12-29-173245-a9f3k2`）命名的私有 Pascal 项目并持久化映射，支持最高 8 路并发互不触发 `AI_BUSY`；Magpie 卡片提供一键清理旧自动项目（保留最近 3 个，绝不删手动项目）。
 - **防 Stage-1 路由降级**：自动识别 Pascal Stage-1 轻量路由器将短消息降级到 `gpt-6-luna` 的情况并自动升级重试，确保实际由你选中的模型（如 `Claude Opus 5.6`、`GPT-6.3 Astra`）执行。
 - **本地工具调用桥接（Claude Code / OpenCode / Cline）**：自动注入精简工具目录，将 JSON 决策（及 `<tool_call>` 回退）还原为标准 Anthropic `tool_use` 块；遇 3D 场景助手拒答时自动重试。
 - **原生图片 / PDF 多模态上传**：自动将 Anthropic 请求中的 Base64 图片与 PDF 通过 `/api/projects/{id}/files/uploads` 上传并作为网页聊天附件发送。
