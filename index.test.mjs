@@ -1849,3 +1849,221 @@ test("v0.3.1: multilingual no-tool prompts stay clean on Attempt 1, multi-retry 
   assert.ok(appendedCode[0].includes("<tool_call>"));
   assert.ok(appendedCode[1].includes("<tool_call>"));
 });
+
+test("v0.3.2: intercepts Codex predictions with tools>=1, prioritizes exec_command/apply_patch, keeps tool bridge across all coding retries, and recovers Chinese local-tool refusals", async () => {
+  // 1. Priority ordering keeps Codex tools (exec_command, apply_patch, write_stdin) at the very top
+  const crowdedTools = [
+    ...Array.from({ length: 18 }, (_, i) => ({
+      name: `aaa_mcp_tool_${String(i).padStart(2, "0")}`,
+      description: "Very long MCP description ".repeat(6),
+      input_schema: { type: "object", properties: { payload: { type: "string" } } },
+    })),
+    {
+      name: "write_stdin",
+      description: "Write to running terminal session",
+      input_schema: { type: "object", properties: { session_id: { type: "number" }, chars: { type: "string" } }, required: ["session_id"] },
+    },
+    {
+      name: "exec_command",
+      description: "Run local shell command",
+      input_schema: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] },
+    },
+    {
+      name: "apply_patch",
+      description: "Apply patch to local files",
+      input_schema: { type: "object", properties: { patch: { type: "string" } }, required: ["patch"] },
+    },
+  ];
+  const summary = _internal.summarizeClientTools(crowdedTools, 600);
+  const summaryLines = summary.split("\n");
+  assert.ok(summaryLines[0].startsWith("- exec_command("));
+  assert.ok(summaryLines[1].startsWith("- apply_patch("));
+  assert.ok(summaryLines[2].startsWith("- write_stdin("));
+
+  // 2. Chinese local-tool / cloud-file refusal detection
+  assert.equal(
+    _internal.looksLikePascalSceneRefusal(
+      "我确实无法直接读取你电脑本地的文件：当前环境里没有任何本地文件系统读取或终端执行工具（上面历史记录里的 exec_command 并不在当前可用工具中），我刚刚也检查了当前项目的云端文件列表，里面目前是空的。",
+    ),
+    true,
+  );
+
+  // 3. Full flow:
+  //    (a) Codex composer_predictions WITH tools: 1 (after tool_use in history) -> intercepted locally (0 upstream calls!)
+  //    (b) Coding session hitting Stage-1 TWICE -> Retry 2 STILL preserves exec_command & <tool_call> bridge AND replays tool_use as <tool_call>!
+  //    (c) Stage-2 refusal ("当前环境里没有任何本地文件系统读取或终端执行工具") even AFTER stage1Escalated -> retried with bridge reminder & returns tool_use!
+  const appendedTexts = [];
+  let wfCalls = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_v32") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: `ai_thread_v32_${wfCalls + 1}`, created: true });
+      }
+      const args = JSON.parse(init.body);
+      appendedTexts.push(args[1].parts[0].text);
+      return makeRscResponse({
+        success: true,
+        invocationId: `ai_inv_v32_${wfCalls + 1}`,
+        threadId: args[2]?.threadId || `ai_thread_v32_${wfCalls + 1}`,
+        isPrivate: false,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      wfCalls += 1;
+      if (wfCalls <= 2) {
+        // Attempt 0 & Retry 1 both hit Stage-1
+        return new Response(
+          makeSseStream([
+            { type: "text-delta", delta: "How can I help with your project?" },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 0.002,
+                finishReason: "stop",
+                model: { provider: "google", modelId: "gemini-4-neon" },
+                promptKey: "community/editor/conversation/route",
+                totalUsage: { inputTokens: 1300, outputTokens: 12 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      if (wfCalls === 3) {
+        // Retry 2 reaches Stage-2, but model initially refuses claiming no local tools
+        return new Response(
+          makeSseStream([
+            {
+              type: "text-delta",
+              delta:
+                "我确实无法直接读取你电脑本地的文件：当前环境里没有任何本地文件系统读取或终端执行工具（上面历史记录里的 exec_command 并不在当前可用工具中）。",
+            },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 1.5,
+                finishReason: "stop",
+                model: { provider: "google", modelId: "gemini-4-neon" },
+                promptKey: "community/editor/scene/route",
+                totalUsage: { inputTokens: 41000, outputTokens: 80 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      // Refusal recovery turn succeeds with real <tool_call> exec_command
+      return new Response(
+        makeSseStream([
+          {
+            type: "text-delta",
+            delta: '<tool_call>{"name":"exec_command","input":{"cmd":"cargo check"}}</tool_call>',
+          },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 1.2,
+              finishReason: "stop",
+              model: { provider: "google", modelId: "gemini-4-neon" },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 42000, outputTokens: 35 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooks = await PascalWebAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        new_thread_per_session: true,
+        strict_model_routing: true,
+        tool_bridge: true,
+        intercept_housekeeping: true,
+      }),
+    },
+    { _fetch: mockFetch, projectId: "project_v32", stage1RetryMs: 1 },
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "tok_v32" }));
+
+  // (a) Codex composer_predictions with tools: 1 -> intercepted locally!
+  const predWithTool = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "gemini-4-neon",
+      stream: true,
+      tools: [{ name: "exec_command", description: "Run shell", input_schema: { type: "object" } }],
+      messages: [
+        { role: "user", content: "检查 D:\\Desktop\\speed" },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_1", name: "exec_command", input: { cmd: "dir" } }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "Cargo.toml" }],
+        },
+        { role: "assistant", content: "已看到 Cargo.toml。" },
+        {
+          role: "user",
+          content:
+            'This is an app-generated request for a suggested next user message. Your suggestion will appear in the user\'s empty message composer. Return only JSON matching this schema: {"type":"object","properties":{"suggestion":{"type":["string","null"]}},"required":["suggestion"]}.',
+        },
+      ],
+    }),
+  });
+  assert.equal(predWithTool.status, 200);
+  const predEvs = await parseAnthropicSse(predWithTool);
+  const predOut = predEvs
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  assert.equal(predOut, '{"suggestion":null}');
+  assert.equal(wfCalls, 0);
+
+  // (b)+(c) Real coding turn with exec_command history: Retry 2 keeps tool catalog & refusal recovery returns tool_use!
+  const codeRes = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "gemini-4-neon",
+      stream: false,
+      tools: crowdedTools,
+      messages: [
+        { role: "user", content: "检查 D:\\Desktop\\speed" },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_1", name: "exec_command", input: { cmd: "ls" } }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "Cargo.toml\ncrates/" }],
+        },
+        { role: "assistant", content: "我看到了 Cargo.toml。" },
+        { role: "user", content: "继续优化 D:\\Desktop\\speed 并运行 cargo check" },
+      ],
+    }),
+  });
+  assert.equal(codeRes.status, 200);
+  const codeJson = await codeRes.json();
+  assert.equal(wfCalls, 4);
+  assert.equal(codeJson.stop_reason, "tool_use");
+  assert.equal(codeJson.content[0].type, "tool_use");
+  assert.equal(codeJson.content[0].name, "exec_command");
+  assert.deepEqual(codeJson.content[0].input, { cmd: "cargo check" });
+  // CRITICAL: Retry 2 (appendedTexts[2]) MUST STILL contain the full Local CLI tool bridge + exec_command!
+  assert.ok(appendedTexts[2].includes("Local CLI tool bridge"));
+  assert.ok(appendedTexts[2].includes("- exec_command("));
+  assert.ok(appendedTexts[2].includes('<tool_call>{"name":"exec_command","input":{"cmd":"ls"}}</tool_call>'));
+});

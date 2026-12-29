@@ -1,5 +1,5 @@
 export const PROVIDER = "pascal-web";
-export const PLUGIN_VERSION = "0.3.1";
+export const PLUGIN_VERSION = "0.3.2";
 export const DEFAULT_ORIGIN = "https://editor.pascal.app";
 export const ANTHROPIC_NPM = "@ai-sdk/anthropic";
 

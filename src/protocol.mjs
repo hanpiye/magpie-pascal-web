@@ -5,6 +5,11 @@ const LOWER_ALNUM = "0123456789abcdefghijklmnopqrstuvwxyz";
 const encoder = new TextEncoder();
 
 export const PRIORITY_TOOLS = [
+  "exec_command",
+  "apply_patch",
+  "write_stdin",
+  "shell",
+  "shell_command",
   "Bash",
   "Read",
   "Edit",
@@ -13,13 +18,17 @@ export const PRIORITY_TOOLS = [
   "Grep",
   "MultiEdit",
   "NotebookEdit",
+  "view_image",
+  "web_search",
+  "WebFetch",
+  "WebSearch",
   "Agent",
   "Task",
   "AskUserQuestion",
-  "WebFetch",
-  "WebSearch",
   "TodoWrite",
+  "update_plan",
   "ToolSearch",
+  "tool_search",
 ];
 
 export function sha256(str) {
@@ -551,9 +560,12 @@ export function formatDialogueMessage(msg, hasTools, opts = {}) {
     }
     if (calls.length > 0) {
       const note = textParts.join("\n").slice(0, 500);
+      const callXml = calls
+        .map((c) => `<tool_call>${JSON.stringify({ name: c.name, input: c.input })}</tool_call>`)
+        .join("\n");
       return {
         role,
-        content: JSON.stringify(note ? { mode: "tools", note, calls } : { mode: "tools", calls }),
+        content: note ? `${note}\n${callXml}` : callXml,
       };
     }
   }
@@ -666,15 +678,32 @@ export function summarizeClientTools(tools, maxChars = 9000) {
   return lines.join("\n");
 }
 
+export function getTopClientToolNames(tools, limit = 4) {
+  if (!Array.isArray(tools) || tools.length === 0) return [];
+  const rank = new Map(PRIORITY_TOOLS.map((n, i) => [n, i]));
+  return [...tools]
+    .filter((t) => t && t.name)
+    .sort((a, b) => {
+      const ra = rank.has(a.name) ? rank.get(a.name) : 1000;
+      const rb = rank.has(b.name) ? rank.get(b.name) : 1000;
+      if (ra !== rb) return ra - rb;
+      return a.name.localeCompare(b.name);
+    })
+    .slice(0, limit)
+    .map((t) => t.name);
+}
+
 export function buildWebChatInstructions(body, wsContext) {
-  const toolsSummary = summarizeClientTools(body.tools, 2600);
+  const toolsSummary = summarizeClientTools(body.tools, 4800);
   if (!toolsSummary) return "";
-  const ctxLine = wsContext ? `${wsContext}\n` : "";
+  const ctxLine = wsContext ? `${wsContext}` : "";
   return [
     "---",
-    'If fulfilling this request needs local file inspection/editing or shell commands, emit `<tool_call>{"name":"ToolName","input":{...}}</tool_call>` using the tools below; otherwise answer directly in plain text/markdown.',
-    ctxLine ? ctxLine.trim() : "",
-    "Local tools (* = required):",
+    "Local CLI tool bridge (active):",
+    '- The external local CLI (Codex / Claude Code) intercepts any `<tool_call>{"name":"ToolName","input":{...}}</tool_call>` block you output in plain text, runs it on the user\'s local machine, and sends the result back on the next turn as `[tool_result ...]`.',
+    "- Because the external CLI executes these tools locally, do NOT inspect Pascal cloud project files and do NOT refuse for lacking native filesystem or shell tools — emit `<tool_call>...</tool_call>` blocks whenever local file access, edits, or commands are needed (multiple blocks allowed per reply).",
+    ctxLine,
+    "Available local tools (* = required):",
     toolsSummary,
   ]
     .filter(Boolean)
@@ -849,8 +878,14 @@ export function buildWebChatTurnText({
   let suffix = "";
   if (hasTools && lastIsTool) {
     suffix = extraHint
-      ? `[Continue using <tool_call>{"name":"...","input":{...}}</tool_call> if more local tool steps are needed, or answer directly in plain text. ${extraHint}]`
-      : '[Continue using <tool_call>{"name":"...","input":{...}}</tool_call> if more local tool steps are needed, or answer directly in plain text.]';
+      ? `[Continue using <tool_call>{"name":"...","input":{...}}</tool_call> if more local tool steps are needed, or provide the final answer in plain text. ${extraHint}]`
+      : '[Continue using <tool_call>{"name":"...","input":{...}}</tool_call> if more local tool steps are needed, or provide the final answer in plain text.]';
+  } else if (hasTools && !isNewThread && !injectToolsHere) {
+    const topNames = getTopClientToolNames(body.tools, 4).join(", ");
+    const bridgeNote = topNames
+      ? `Local CLI tool bridge is active (emit <tool_call>{"name":"...","input":{...}}</tool_call> in plain text for local tools such as ${topNames}; do not check Pascal cloud files).`
+      : 'Local CLI tool bridge is active (emit <tool_call>{"name":"...","input":{...}}</tool_call> in plain text for local tools).';
+    suffix = extraHint ? `[${bridgeNote} ${extraHint}]` : `[${bridgeNote}]`;
   } else if (extraHint) {
     suffix = `[${extraHint}]`;
   }
@@ -956,7 +991,9 @@ export function detectInternalHousekeeping(body, interceptHousekeeping = true) {
   const combined = `${sys}\n${userText}`;
   const noTools = !Array.isArray(body.tools) || body.tools.length === 0;
 
-  if (interceptHousekeeping && noTools) {
+  // Codex / Orca composer_predictions may include 1+ stub tools when tool_use exists in history,
+  // so match these unmistakable app-generated prediction envelopes regardless of body.tools.length.
+  if (interceptHousekeeping) {
     const schemaProps = body.output_config?.format?.schema?.properties;
     const isSingleSuggestionSchema =
       Boolean(schemaProps && typeof schemaProps === "object") &&
@@ -1233,6 +1270,12 @@ export function looksLikePascalSceneRefusal(text) {
     /\bplease use a coding assistant\b/i.test(t) ||
     /\b(?:can['’]t|cannot|unable to)\s+(?:perform|do|complete|execute|handle)\s+(?:it|this|that)\s+here\b/i.test(t) ||
     /无法在此环境|无法在这里(?:运行|执行|修改|访问|创建|读取|编辑)|无法访问或运行本地|无法访问.*本地.*工具|无法读取你的工作区|没有\s*Bash.*本地工具/i.test(t) ||
+    /无法(?:直接)?(?:读取|访问|修改|编辑|执行|运行).{0,18}(?:本地|电脑).{0,18}(?:文件|目录|命令|终端)|没有任何本地(?:文件系统|终端|shell|命令)|不在当前可用工具中|当前项目的云端文件列表|云端文件列表.{0,12}空/i.test(
+      t,
+    ) ||
+    /\bnot\s+(?:in|among)\s+(?:my|the)\s+(?:current|available)\s+tools\b|\bno\s+local\s+(?:filesystem|file\s+system|shell|terminal)\s+(?:read|access|execution)?\s*tools?\b/i.test(
+      t,
+    ) ||
     /\b(?:can['’]t|cannot|don['’]t have access to)\s+(?:create|access|run|edit|modify|inspect|read|write)\b[\s\S]{0,80}\b(?:branch|repo|repository|local|file|files|command|commands|shell|workspace|directory)\b/i.test(
       t,
     )
