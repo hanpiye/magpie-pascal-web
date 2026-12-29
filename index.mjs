@@ -153,6 +153,7 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
     pingIntervalMs: parseNumberOption(opts.pingIntervalMs, undefined, 3000, 1),
     busyRetryMs: parseNumberOption(opts.busyRetryMs, undefined, 1500, 1),
     transient5xxMs: parseNumberOption(opts.transient5xxMs, undefined, 2000, 1),
+    stage1RetryMs: parseNumberOption(opts.stage1RetryMs, undefined, 350, 0),
   };
 
   const readSwitch = (key, fallback) => {
@@ -183,6 +184,7 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       pingIntervalMs: defaults.pingIntervalMs,
       busyRetryMs: defaults.busyRetryMs,
       transient5xxMs: defaults.transient5xxMs,
+      stage1RetryMs: defaults.stage1RetryMs,
     };
   };
 

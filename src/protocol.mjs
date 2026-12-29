@@ -449,7 +449,7 @@ export function compactReadLineNumbers(text) {
 export function stripClientEnvelopeTags(text) {
   return String(text || "")
     .replace(
-      /<(?:system-reminder|permissions instructions|environment_context|collaboration_mode|app-context|apps_instructions|turn_aborted|model_switch|model_catalog_change|INSTRUCTIONS)>[\s\S]*?<\/(?:system-reminder|permissions instructions|environment_context|collaboration_mode|app-context|apps_instructions|turn_aborted|model_switch|model_catalog_change|INSTRUCTIONS)>/gi,
+      /<(system-reminder|permissions instructions|environment_context|collaboration_mode|app-context|apps_instructions|turn_aborted|model_switch|model_catalog_change|INSTRUCTIONS|user_instructions|developer_instructions|skills_instructions|multi_agent_role|multi_agent_mode)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi,
       "",
     )
     .replace(/\n{3,}/g, "\n\n")
@@ -691,6 +691,35 @@ export function isTrivialShortGreeting(text) {
   );
 }
 
+function explicitlyForbidsToolsOrCode(text) {
+  const s = String(text || "");
+  if (!s) return false;
+  return (
+    /\b(?:do not|don['’]t|never)\s+(?:call|use|invoke|run|execute)\b[\s\S]{0,40}\b(?:any\s+)?(?:tool|tools|code|python|scripts?|calculators?)\b/i.test(
+      s,
+    ) ||
+    /\bwithout\s+(?:calling|using|invoking|running)\s+(?:any\s+)?(?:tool|tools|code|python)\b/i.test(s) ||
+    /\bn[aã]o\s+(?:chame|use|utilize|invoque)\b[\s\S]{0,30}\b(?:nenhuma\s+)?ferramenta/i.test(s) ||
+    /\bn[aã]o\s+(?:escreva|execute|rode)\b[\s\S]{0,20}\bc[oó]digo/i.test(s) ||
+    /\b(?:verwenden|nutzen|rufen)\s+sie\s+keine\s+werkzeuge\b|\bkeinen?\s+code\s+(?:ausf[uü]hren|aus)\b/i.test(
+      s,
+    ) ||
+    /\bnon\s+(?:chiamare|usare|utilizzare)\b[\s\S]{0,25}\bstrument[oi]\b|\bnon\s+(?:scrivere|eseguire)\b[\s\S]{0,20}\bcodice\b/i.test(
+      s,
+    ) ||
+    /\bno\s+(?:llame|llames|use|uses|utilice|utilices)\b[\s\S]{0,25}\bherramienta|\bno\s+(?:escriba|ejecute)\b[\s\S]{0,20}\bc[oó]digo/i.test(
+      s,
+    ) ||
+    /\bn['’](?:appelez|utilisez)\b[\s\S]{0,25}\baucun\s+outil|\bn['’](?:[eé]crivez|ex[eé]cutez)\b[\s\S]{0,20}\bcode\b/i.test(
+      s,
+    ) ||
+    /(?:不要|请勿|勿|禁止|切勿|不得)[\s\S]{0,12}(?:调用|使用|运行|执行)[\s\S]{0,12}(?:任何)?(?:工具|代码|脚本|Python)/i.test(
+      s,
+    ) ||
+    /ツール[\s\S]{0,16}(?:呼び出さ|使用し|使わ)ない|コード[\s\S]{0,16}(?:書か|実行し)ない/.test(s)
+  );
+}
+
 export function looksLikeWorkspaceCodingIntent(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return false;
   for (const m of messages) {
@@ -703,16 +732,36 @@ export function looksLikeWorkspaceCodingIntent(messages) {
   if (!latest || latest.role !== "user") return false;
   const raw = stripClientEnvelopeTags(extractTextFromContent(latest.content));
   if (!raw) return false;
-  return (
-    /(?:^|[\s`"'(])(?:[\w.-]+[\\/][\w.-]+|[\w.-]+\.(?:m?js|cjs|ts|tsx|jsx|py|go|rs|java|c|cpp|h|json|yaml|yml|toml|md|sh|ps1|css|html|sql|env))\b/i.test(
+
+  // Never attach local CLI tool instructions when the prompt explicitly forbids tools/code execution
+  if (explicitlyForbidsToolsOrCode(raw)) {
+    return false;
+  }
+
+  // Real local file paths (drive letter, known root/relative path prefixes, or code/config file extensions)
+  const hasRealFilePath =
+    /(?:^|[\s`"'(])(?:[a-z]:\\[\w.-]+|(?:\/(?:Users|home|etc|var|opt|tmp|src|app|packages)|\.{1,2}[\\/]|(?:src|lib|app|test|tests|packages|components|pages|api|scripts|docs|config|\.github)[\\/])[\w./\\-]+|[\w.-]+\.(?:m?js|cjs|ts|tsx|jsx|py|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|rb|php|json|jsonc|yaml|yml|toml|ini|md|sh|bash|zsh|ps1|bat|css|scss|html|xml|sql|env|lock|vue|svelte|astro))\b/i.test(
       raw,
-    ) ||
-    /\b(?:git|npm|pnpm|yarn|bun|pytest|cargo|docker|kubectl|bash|powershell|terminal|shell|repo|repository|codebase|directory|folder|workspace|commit|branch|diff|patch|refactor|debug|compile|build|lint|fix|edit|write|create|delete|search|grep|find|run|execute|inspect|read|open|check)\b/i.test(
+    );
+  if (hasRealFilePath) return true;
+
+  // Unambiguous software engineering / shell / repository terminology
+  const hasDevKeyword =
+    /\b(?:git|github|gitlab|npm|pnpm|yarn|bun|pip|uv|pytest|jest|vitest|cargo|rustc|docker|dockerfile|kubectl|terraform|bash|powershell|terminal|cli|repo|repository|codebase|workspace|directory|folder|filesystem|commit|branch|pull request|rebase|diff|patch|refactor|debug|compile|webpack|vite|eslint|tsc|tsconfig|grep|ripgrep|curl|ssh|localhost|stderr|stdout|traceback|stack trace|unit test)\b/i.test(
       raw,
-    ) ||
-    /(?:文件|目录|文件夹|仓库|代码|项目|报错|日志|修复|修改|重构|运行|执行|测试|编译|打包|提交|推送|安装|配置|脚本|函数|接口|插件|查看|读取|检查|帮我写|帮我改|帮我查|看下|看看|本地)/.test(
+    );
+  if (hasDevKeyword) return true;
+
+  // Generic English action verbs ONLY when paired with a concrete workspace/code noun
+  const hasVerbPlusCodeNoun =
+    /\b(?:fix|edit|modify|update|create|delete|rename|inspect|read|open|check|search|find|run|execute|build|lint|test|install)\b[\s\S]{0,28}\b(?:file|files|folder|dir|directory|code|codebase|repo|bug|bugs|error|errors|log|logs|script|scripts|command|commands|test|tests|plugin|component|module|function|class|config|package|packages|dependencies|branch|commit|pr|server)\b/i.test(
       raw,
-    )
+    );
+  if (hasVerbPlusCodeNoun) return true;
+
+  // Chinese workspace/coding intent (excluding explicit no-tool/no-code prompts already filtered above)
+  return /(?:文件|目录|文件夹|仓库|报错|日志|修复|修改|重构|编译|打包|提交|推送|安装|配置|插件|工作区|终端|命令行|本地|帮我写|帮我改|帮我查|看下日志|看看日志|运行测试|执行测试|写个脚本|改代码|看代码|查代码)/.test(
+    raw,
   );
 }
 
@@ -1178,6 +1227,9 @@ export function looksLikePascalSceneRefusal(text) {
   return (
     /建筑场景|场景编辑助手|不涉及.*场景|3D\s*场景.*工具|只有\s*Pascal/i.test(t) ||
     /\b(?:architectural|3d|building)\s+scene\b/i.test(t) ||
+    /\bsem\s+consultar\s+ou\s+alterar\s+a\s+cena\b|\bsans\s+consulter\s+ni\s+modifier\s+la\s+sc[eè]ne\b|\bsin\s+consultar\s+ni\s+modificar\s+la\s+escena\b|\bohne\s+die\s+szene\b/i.test(
+      t,
+    ) ||
     /\bplease use a coding assistant\b/i.test(t) ||
     /\b(?:can['’]t|cannot|unable to)\s+(?:perform|do|complete|execute|handle)\s+(?:it|this|that)\s+here\b/i.test(t) ||
     /无法在此环境|无法在这里(?:运行|执行|修改|访问|创建|读取|编辑)|无法访问或运行本地|无法访问.*本地.*工具|无法读取你的工作区|没有\s*Bash.*本地工具/i.test(t) ||

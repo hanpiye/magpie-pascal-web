@@ -1,6 +1,6 @@
 {
   "name": "magpie-pascal-web",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Magpie & OpenCode provider plugin that connects directly to Pascal Editor web chat (editor.pascal.app) via browser session cookie (no API key required)",
   "type": "module",
   "main": "./opencode.mjs",

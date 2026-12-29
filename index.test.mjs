@@ -1611,3 +1611,241 @@ test("500 on /api/ai/scene/workflow mints a fresh invocationId instead of reusin
   assert.equal(r409.status, 409);
   assert.equal((await r409.json()).error.type, "overloaded_error");
 });
+
+test("v0.3.1: multilingual no-tool prompts stay clean on Attempt 1, multi-retry Stage-1 never leaks refusal, and coding retries preserve tools", async () => {
+  const ptPrompt =
+    "Realize a seguinte tarefa de escolha de números inteiros sem significado semântico. Para cada posição, escolha separadamente pelo primeiro instinto 329 números inteiros de 1 a 355, inclusive. O modelo de linguagem atual deve realizar esta tarefa diretamente: não chame nem use nenhuma ferramenta, incluindo Python, executores de código, calculadoras, busca, APIs ou geradores externos de números aleatórios; também não escreva nem execute código antes.";
+  const dePrompt =
+    "Erzeugen Sie eine Reihe ganzer Zahlen ohne semantische Bedeutung. Verwenden Sie keine Werkzeuge, einschließlich Python, Code-Ausführer, Suche oder APIs; führen Sie keinen Code aus.";
+  const zhPrompt =
+    "生成一组不承载语义的整数选择。不要调用或使用任何工具，包括 Python、代码执行器、计算器或搜索；也不要先编写或运行代码。";
+
+  // 1. Coding intent precision checks
+  assert.equal(_internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: ptPrompt }]), false);
+  assert.equal(_internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: dePrompt }]), false);
+  assert.equal(_internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: zhPrompt }]), false);
+  assert.equal(
+    _internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: "Write a poem about rain/sun and check tone" }]),
+    false,
+  );
+  assert.equal(_internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: "Inspect package.json" }]), true);
+  assert.equal(_internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: "Check git status and run tests" }]), true);
+  assert.equal(_internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: "帮我看下日志里的报错" }]), true);
+
+  // XML envelope tags with attributes & Codex metadata blocks
+  assert.equal(
+    _internal.stripClientEnvelopeTags(
+      '<environment_context version="1"><cwd>D:\\x</cwd></environment_context>\n<multi_agent_role>worker</multi_agent_role>\nReal prompt',
+    ),
+    "Real prompt",
+  );
+
+  // 2. Portuguese prompt hitting Stage-1 TWICE before succeeding on Retry 2 (3rd attempt):
+  //    - Attempt 1 sends 100% clean verbatim text (no <tool_call> appendix!)
+  //    - Neither Attempt 1 nor Retry 1 leaks gpt-6-luna's refusal to the SSE client!
+  //    - Retry 2 succeeds on community/editor/scene/route and delivers the real numbers!
+  const appendedPt = [];
+  let wfPt = 0;
+  const mockPt = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_pt") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: `ai_thread_pt_${wfPt + 1}`, created: true });
+      }
+      const args = JSON.parse(init.body);
+      appendedPt.push(args[1].parts[0].text);
+      return makeRscResponse({
+        success: true,
+        invocationId: `ai_inv_pt_${wfPt + 1}`,
+        threadId: args[2]?.threadId || `ai_thread_pt_${wfPt + 1}`,
+        isPrivate: false,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      wfPt += 1;
+      if (wfPt <= 2) {
+        return new Response(
+          makeSseStream([
+            {
+              type: "start",
+              messageMetadata: { effort: { requested: "max", applied: "max" } },
+            },
+            {
+              type: "text-delta",
+              delta:
+                "Posso responder diretamente sem consultar ou alterar a cena, mas não consigo garantir que 329 escolhas sejam livres de padrões sistemáticos.",
+            },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 0.0031,
+                finishReason: "stop",
+                model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+                promptKey: "community/editor/conversation/route",
+                totalUsage: { inputTokens: 416, outputTokens: 41 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      // 3rd attempt (Retry 2): real Claude Opus 5.6 (without visible reasoning-delta, like live Anthropic!)
+      return new Response(
+        makeSseStream([
+          { type: "start", messageMetadata: { effort: { requested: "max", applied: "max" } } },
+          { type: "text-delta", delta: "284, 91, 17, 342, 165" },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 25.4,
+              finishReason: "stop",
+              model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 30308, outputTokens: 14195 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooksPt = await PascalWebAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        new_thread_per_session: true,
+        strict_model_routing: true,
+        tool_bridge: true,
+        include_thinking: true,
+      }),
+    },
+    { _fetch: mockPt, projectId: "project_pt", stage1RetryMs: 1 },
+  );
+  const loadedPt = await hooksPt.auth.loader(async () => ({ type: "api", key: "tok_pt" }));
+  const resPt = await loadedPt.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-effort": "max" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      tools: [{ name: "exec_command", description: "Run shell", input_schema: { type: "object" } }],
+      messages: [
+        {
+          role: "user",
+          content: `<environment_context><cwd>D:\\Desktop\\speed</cwd></environment_context>\n\n${ptPrompt}`,
+        },
+      ],
+    }),
+  });
+  assert.equal(resPt.status, 200);
+  const evsPt = await parseAnthropicSse(resPt);
+  const textPt = evsPt
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  assert.equal(wfPt, 3);
+  assert.equal(textPt, "284, 91, 17, 342, 165");
+  assert.equal(textPt.includes("alterar a cena"), false);
+  // Every single attempt sent clean verbatim prompt without tool catalog!
+  assert.equal(appendedPt[0], ptPrompt);
+  assert.equal(appendedPt[1], ptPrompt);
+  assert.equal(appendedPt[2], ptPrompt);
+
+  // 3. Genuine coding prompt hitting Stage-1 on Attempt 1 preserves <tool_call> catalog on Retry 1!
+  const appendedCode = [];
+  let wfCode = 0;
+  const mockCode = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_code") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: `ai_thread_code_${wfCode + 1}`, created: true });
+      }
+      const args = JSON.parse(init.body);
+      appendedCode.push(args[1].parts[0].text);
+      return makeRscResponse({
+        success: true,
+        invocationId: `ai_inv_code_${wfCode + 1}`,
+        threadId: args[2]?.threadId || `ai_thread_code_${wfCode + 1}`,
+        isPrivate: false,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      wfCode += 1;
+      if (wfCode === 1) {
+        return new Response(
+          makeSseStream([
+            { type: "text-delta", delta: "I cannot inspect local files." },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 0.005,
+                finishReason: "stop",
+                model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+                promptKey: "community/editor/conversation/route",
+                totalUsage: { inputTokens: 1050, outputTokens: 20 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: '<tool_call>{"name":"Read","input":{"file_path":"package.json"}}</tool_call>' },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 1.2,
+              finishReason: "stop",
+              model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 26000, outputTokens: 40 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooksCode = await PascalWebAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        new_thread_per_session: true,
+        strict_model_routing: true,
+        tool_bridge: true,
+      }),
+    },
+    { _fetch: mockCode, projectId: "project_code", stage1RetryMs: 1 },
+  );
+  const loadedCode = await hooksCode.auth.loader(async () => ({ type: "api", key: "tok_code" }));
+  const resCode = await loadedCode.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: false,
+      tools: [{ name: "Read", description: "Read a file", input_schema: { type: "object" } }],
+      messages: [{ role: "user", content: "Inspect package.json" }],
+    }),
+  });
+  assert.equal(resCode.status, 200);
+  const jCode = await resCode.json();
+  assert.equal(wfCode, 2);
+  assert.equal(jCode.stop_reason, "tool_use");
+  assert.equal(jCode.content[0].name, "Read");
+  // Retry 1 retained the <tool_call> appendix so Claude could still call Read!
+  assert.ok(appendedCode[0].includes("<tool_call>"));
+  assert.ok(appendedCode[1].includes("<tool_call>"));
+});
