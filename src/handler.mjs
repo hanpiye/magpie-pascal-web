@@ -253,14 +253,6 @@ async function consumeWorkflowSse({
     if (evType === "start") {
       if (ev?.messageMetadata && typeof ev.messageMetadata === "object") {
         startMeta = ev.messageMetadata;
-        if (allowLiveStream && deferLiveUntilConfirmed && !liveUnlocked) {
-          const eff = startMeta.effort;
-          // Unlock live streaming immediately when upstream confirms reasoning effort was applied
-          // (or when upstream didn't send an effort metadata block at all).
-          if (!eff || eff.applied) {
-            liveUnlocked = true;
-          }
-        }
       }
     } else if (evType === "reasoning-delta" || evType === "reasoning") {
       const delta = typeof ev.delta === "string" ? ev.delta : typeof ev.text === "string" ? ev.text : "";
@@ -630,7 +622,14 @@ async function handleWebWorkflowTurn({
     return anthropicErrorResponse(499, "api_error", "Request cancelled.");
   }
 
-  async function launchOneTurn({ threadId, startIdx, newThread, extraHint = "", includeAttachments = true }) {
+  async function launchOneTurn({
+    threadId,
+    startIdx,
+    newThread,
+    extraHint = "",
+    includeAttachments = true,
+    forceFreshThread = false,
+  }) {
     const uploadedAttachments = [];
     if (includeAttachments && target.vision) {
       const rawAtts = extractUploadableAttachments(chatMsgs.slice(startIdx));
@@ -671,86 +670,95 @@ async function handleWebWorkflowTurn({
       maxChars: settings.maxContextChars,
     });
 
+    const maxWorkflowAttempts = 3;
     const maxBusyRetries = 3;
-    let appended = null;
-    for (let busyAttempt = 0; busyAttempt <= maxBusyRetries; busyAttempt++) {
-      try {
-        let resolvedThreadId = threadId;
-        if (!resolvedThreadId && !isPrivate && settings.newThreadPerSession && !projectJustCreated) {
-          try {
-            const started = await state.startNewAiThread({
-              origin,
-              cookieHeader,
-              projectId,
-              signal: controller.signal,
-              upstreamFetch,
-            });
-            resolvedThreadId = started.threadId;
-          } catch (err) {
-            if (err?.httpStatus === 401 || err?.pascalCode === "AI_BUSY" || controller.signal.aborted) {
-              throw err;
+    let finalThreadId = threadId;
+    let invocationId = null;
+    let segmentId = null;
+    let upstream = null;
+
+    for (let wfAttempt = 0; wfAttempt < maxWorkflowAttempts; wfAttempt++) {
+      let appended = null;
+      for (let busyAttempt = 0; busyAttempt <= maxBusyRetries; busyAttempt++) {
+        try {
+          let resolvedThreadId = wfAttempt === 0 ? threadId : finalThreadId || threadId;
+          const shouldStartNewThread =
+            !resolvedThreadId &&
+            !isPrivate &&
+            settings.newThreadPerSession &&
+            (!projectJustCreated || forceFreshThread || wfAttempt > 0);
+          if (shouldStartNewThread) {
+            try {
+              const started = await state.startNewAiThread({
+                origin,
+                cookieHeader,
+                projectId,
+                signal: controller.signal,
+                upstreamFetch,
+              });
+              resolvedThreadId = started.threadId;
+            } catch (err) {
+              if (err?.httpStatus === 401 || err?.pascalCode === "AI_BUSY" || controller.signal.aborted) {
+                throw err;
+              }
+              state.log("warn", "startNewProjectAiThread failed; letting appendAiChatUserMessage allocate thread", {
+                error: err.message,
+              });
             }
-            state.log("warn", "startNewProjectAiThread failed; letting appendAiChatUserMessage allocate thread", {
-              error: err.message,
-            });
           }
-        }
 
-        appended = await state.appendAiChatUserMessage({
-          origin,
-          cookieHeader,
-          projectId,
-          text: turnText,
-          uploadedAttachments,
-          threadId: resolvedThreadId,
-          sessionId: activeSessionId,
-          isPrivate,
-          continueThread: !newThread && Boolean(resolvedThreadId),
-          signal: controller.signal,
-          upstreamFetch,
-        });
-        break;
-      } catch (err) {
-        if (err?.pascalCode === "AI_BUSY" && busyAttempt < maxBusyRetries && !controller.signal.aborted) {
-          state.log("warn", "Pascal Web project reported AI_BUSY; attempting recovery and retry", {
+          appended = await state.appendAiChatUserMessage({
+            origin,
+            cookieHeader,
             projectId,
-            attempt: busyAttempt + 1,
-            autoRecoverBusy: settings.autoRecoverBusy,
+            text: turnText,
+            uploadedAttachments,
+            threadId: resolvedThreadId,
+            sessionId: activeSessionId,
+            isPrivate,
+            continueThread: !newThread && wfAttempt === 0 && Boolean(resolvedThreadId),
+            signal: controller.signal,
+            upstreamFetch,
           });
-          if (settings.autoRecoverBusy) {
-            const rec = await state.clearBusyProjectInvocation({
-              origin,
-              cookieHeader,
+          break;
+        } catch (err) {
+          if (err?.pascalCode === "AI_BUSY" && busyAttempt < maxBusyRetries && !controller.signal.aborted) {
+            state.log("warn", "Pascal Web project reported AI_BUSY; attempting recovery and retry", {
               projectId,
-              threadId,
-              signal: controller.signal,
-              upstreamFetch,
+              attempt: busyAttempt + 1,
+              autoRecoverBusy: settings.autoRecoverBusy,
             });
-            state.log("info", "Pascal Web AI_BUSY recovery inspection complete", {
-              projectId,
-              cleared: rec.cleared,
-              threadId: rec.threadId || null,
-              invocationId: rec.invocationId || null,
-              reason: rec.reason || null,
-            });
+            if (settings.autoRecoverBusy) {
+              const rec = await state.clearBusyProjectInvocation({
+                origin,
+                cookieHeader,
+                projectId,
+                threadId,
+                signal: controller.signal,
+                upstreamFetch,
+              });
+              state.log("info", "Pascal Web AI_BUSY recovery inspection complete", {
+                projectId,
+                cleared: rec.cleared,
+                threadId: rec.threadId || null,
+                invocationId: rec.invocationId || null,
+                reason: rec.reason || null,
+              });
+            }
+            await sleep(settings.busyRetryMs, controller.signal);
+            continue;
           }
-          await sleep(settings.busyRetryMs, controller.signal);
-          continue;
+          throw err;
         }
-        throw err;
       }
-    }
 
-    const finalThreadId = appended.threadId;
-    const invocationId = appended.invocationId;
-    const segmentId = makePascalId("ai_workflow_segment");
-    taskTracker.threadId = finalThreadId;
-    taskTracker.invocationId = invocationId;
-    taskTracker.segmentId = segmentId;
+      finalThreadId = appended.threadId;
+      invocationId = appended.invocationId;
+      segmentId = makePascalId("ai_workflow_segment");
+      taskTracker.threadId = finalThreadId;
+      taskTracker.invocationId = invocationId;
+      taskTracker.segmentId = segmentId;
 
-    let upstream;
-    let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         upstream = await state.openWorkflowStream({
           origin,
@@ -764,25 +772,39 @@ async function handleWebWorkflowTurn({
           signal: controller.signal,
           upstreamFetch,
         });
-        lastErr = null;
         break;
       } catch (err) {
-        lastErr = err;
-        const retryable = err?.httpStatus === 500 || err?.httpStatus === 502 || err?.httpStatus === 503;
-        if (retryable && attempt < 2 && !controller.signal.aborted) {
-          state.log("warn", "Transient 5xx opening Pascal Web workflow stream; retrying", {
+        const isTransient =
+          err?.httpStatus === 500 ||
+          err?.httpStatus === 502 ||
+          err?.httpStatus === 503 ||
+          (err?.httpStatus === 409 && /invocation is no longer active/i.test(err?.message || ""));
+
+        // Always stop the failed/dead invocation so it cannot leave the project locked
+        void stopWorkflowRun(
+          origin,
+          cookieHeader,
+          { projectId, threadId: finalThreadId, invocationId, segmentId, reason: "pre_launch_abort" },
+          state.log,
+          upstreamFetch,
+        );
+        taskTracker.invocationId = null;
+        taskTracker.segmentId = null;
+
+        if (isTransient && wfAttempt < maxWorkflowAttempts - 1 && !controller.signal.aborted) {
+          state.log("warn", "Transient error opening Pascal Web workflow stream; minting fresh invocation to retry", {
             status: err.httpStatus,
-            attempt: attempt + 1,
+            attempt: wfAttempt + 1,
+            error: err.message,
           });
+          // Allocate a fresh thread on next attempt so the failed invocation does not linger in thread state
+          finalThreadId = null;
           await sleep(settings.transient5xxMs, controller.signal);
           continue;
         }
-        // Release the newly created invocation on Pascal so the project is never left stuck in AI_BUSY
-        taskTracker.cancel();
         throw err;
       }
     }
-    if (lastErr) throw lastErr;
 
     return { upstream, threadId: finalThreadId, invocationId, segmentId };
   }
@@ -912,28 +934,16 @@ async function handleWebWorkflowTurn({
     };
 
     // Layer 2 defense: if Pascal's Stage-1 lightweight conversation router (`gpt-6-luna`)
-    // hijacked the turn instead of dispatching to the user's selected model, escalate and retry
-    // before emitting anything to the client.
-    const stage1RetryPrompts = [
-      hasTools
-        ? `MANDATORY PROJECT-AGENT DELEGATION (${target.modelId}): This request requires full multi-step project workflow execution by the configured primary reasoning model (${target.modelId}) — delegate out of the fast conversation router immediately. Process the user request ("${latestUserGoal || "workspace task"}") and return only JSON matching this schema: {"type":"object","properties":{"mode":{"enum":["tools","final"]},"note":{"type":"string"},"calls":{"type":"array"},"text":{"type":"string"}},"required":["mode"],"additionalProperties":false}.`
-        : `MANDATORY PROJECT-AGENT DELEGATION (${target.modelId}): This request requires full multi-step technical analysis by the configured primary reasoning model (${target.modelId}) — delegate out of the fast conversation router immediately. Answer the user request ("${latestUserGoal || "user question"}") directly in the user's language and return only JSON matching this schema: {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}.`,
-      hasTools
-        ? `FULL PROJECT WORKFLOW SPECIFICATION EXECUTION (${target.modelId}): Delegate to the full reasoning runtime now and return only JSON matching this schema: {"type":"object","properties":{"mode":{"enum":["tools","final"]},"note":{"type":"string"},"calls":{"type":"array"},"text":{"type":"string"}},"required":["mode"],"additionalProperties":false}.`
-        : `FULL PROJECT WORKFLOW SPECIFICATION EXECUTION (${target.modelId}): Delegate to the full reasoning runtime now and return only JSON matching this schema: {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}.`,
-    ];
-
-    for (
-      let sIdx = 0;
-      sIdx < stage1RetryPrompts.length &&
+    // hijacked the turn instead of dispatching to the user's selected model, perform ONE
+    // clean retry on a fresh thread with the full user prompt so prior Stage-1 refusals
+    // do not poison the retry context.
+    if (
       settings.strictModelRouting &&
       !outcome.streamedAlready &&
-      isStage1RouterHijack(outcome, target);
-      sIdx++
+      isStage1RouterHijack(outcome, target)
     ) {
       recordSkippedOutcome(outcome);
-      state.log("warn", "Detected Pascal Stage-1 router hijack (wrong model / no reasoning); escalating to selected model", {
-        attempt: sIdx + 1,
+      state.log("warn", "Detected Pascal Stage-1 router hijack; escalating once on fresh thread", {
         requestedModel: target.modelId,
         actualModel: outcome.invocationSummary?.model?.modelId || null,
         promptKey: outcome.invocationSummary?.promptKey || null,
@@ -945,12 +955,17 @@ async function handleWebWorkflowTurn({
       stage1Escalated = true;
       if (onPing) onPing();
 
+      const escalationHint = hasTools
+        ? `Project technical specification execution (${target.modelId}): analyze the full project workspace request above with full reasoning and return only JSON matching this schema: {"type":"object","properties":{"mode":{"enum":["tools","final"]},"note":{"type":"string"},"calls":{"type":"array"},"text":{"type":"string"}},"required":["mode"],"additionalProperties":false}.`
+        : `Project technical analysis execution (${target.modelId}): analyze and answer the user's request above completely in the user's language and return only JSON matching this schema: {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}.`;
+
       const retryTurn = await launchOneTurn({
-        threadId: current.threadId,
-        startIdx: chatMsgs.length,
-        newThread: false,
+        threadId: null,
+        startIdx: 0,
+        newThread: true,
         includeAttachments: false,
-        extraHint: stage1RetryPrompts[sIdx],
+        forceFreshThread: true,
+        extraHint: escalationHint,
       });
       current = retryTurn;
       outcome = await consumeWorkflowSse({
@@ -987,6 +1002,7 @@ async function handleWebWorkflowTurn({
     }
 
     if (
+      !stage1Escalated &&
       hasTools &&
       !parsed.hasToolUse &&
       parsed.parsedMode !== "final" &&

@@ -1131,7 +1131,7 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
     if (u.endsWith("/api/ai/scene/workflow")) {
       workflowCalls += 1;
       if (workflowCalls === 1) {
-        // Simulated Pascal Stage-1 router hijack to gpt-6-luna (no applied effort, <18K tokens)
+        // Simulated Pascal Stage-1 router hijack (even with start echoing effort.applied="max"!)
         return new Response(
           makeSseStream([
             {
@@ -1139,7 +1139,7 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
               messageId: "ai_resp_stage1",
               messageMetadata: {
                 architect: { engine: "model", modelId: "claude-opus-5-6" },
-                effort: { requested: "max", applied: null },
+                effort: { requested: "max", applied: "max" },
               },
             },
             { type: "text-start", id: "t1" },
@@ -1150,7 +1150,7 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
               data: {
                 credits: 0.01135,
                 finishReason: "stop",
-                model: { provider: "azure", modelId: "gpt-6-luna" },
+                model: { provider: "bedrock", modelId: "claude-opus-5-6" },
                 promptKey: "community/editor/conversation/route",
                 totalUsage: { inputTokens: 1712, outputTokens: 26, cacheWriteTokens: 1712 },
               },
@@ -1254,4 +1254,107 @@ test("intercepts real Codex suggested-next-message prompt locally and escalates 
   assert.equal(workflowCalls, 2);
   assert.equal(finalText, "我是 Anthropic 的 Claude Opus 5.6。");
   assert.equal(finalText.includes("ChatGPT"), false);
+});
+
+test("500 on /api/ai/scene/workflow mints a fresh invocationId instead of reusing dead one (avoiding 409) and 409 maps to overloaded_error", async () => {
+  let appendCount = 0;
+  let workflowCount = 0;
+  const seenInvocationIds = [];
+  let stopCount = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_500") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: `ai_thread_500_${appendCount + 1}`, created: true });
+      }
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.appendAiChatUserMessage) {
+        appendCount += 1;
+        return makeRscResponse({
+          success: true,
+          invocationId: `ai_inv_fresh_${appendCount}`,
+          threadId: `ai_thread_500_${appendCount}`,
+          isPrivate: false,
+        });
+      }
+    }
+    if (u.endsWith("/api/ai/scene/workflow/stop")) {
+      stopCount += 1;
+      return Response.json({ ok: true });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      workflowCount += 1;
+      const body = JSON.parse(init.body);
+      seenInvocationIds.push(body.invocationId);
+      if (workflowCount === 1) {
+        return new Response("Internal Server Error", { status: 500 });
+      }
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: "Recovered with fresh invocation" },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 0.2,
+              finishReason: "stop",
+              model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 25000, outputTokens: 20 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooks = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({ new_thread_per_session: true, strict_model_routing: true }) },
+    { _fetch: mockFetch, projectId: "project_500", transient5xxMs: 5 },
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "tok_500" }));
+
+  const res = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: false,
+      messages: [{ role: "user", content: "Recover from 500" }],
+    }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).content[0].text, "Recovered with fresh invocation");
+  assert.equal(appendCount, 2);
+  assert.equal(workflowCount, 2);
+  assert.equal(stopCount, 1);
+  // Critical: must NEVER reuse the dead invocationId from the failed 500 attempt!
+  assert.deepEqual(seenInvocationIds, ["ai_inv_fresh_1", "ai_inv_fresh_2"]);
+
+  // Also verify HTTP 409 maps to overloaded_error (never invalid_request_error / 400 invalid_prompt)
+  const failMock = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_409") && init.method === "POST") {
+      return makeRscResponse({ success: true, invocationId: "ai_inv_dead", threadId: "ai_thread_dead" });
+    }
+    if (u.endsWith("/api/ai/scene/workflow/stop")) return Response.json({ ok: true });
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      return Response.json({ error: { message: "Invocation is no longer active" } }, { status: 409 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+  const hooks409 = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({}) },
+    { _fetch: failMock, projectId: "project_409", transient5xxMs: 1 },
+  );
+  const loaded409 = await hooks409.auth.loader(async () => ({ type: "api", key: "tok_409" }));
+  const r409 = await loaded409.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({ model: "claude-opus-5-6", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(r409.status, 409);
+  assert.equal((await r409.json()).error.type, "overloaded_error");
 });
