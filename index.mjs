@@ -16,15 +16,19 @@ import {
 } from "./src/models.mjs";
 import {
   buildAnthropicUsage,
+  buildConversationProjectName,
   buildWebChatInstructions,
   buildWebChatTurnText,
+  createEmptyProjectSceneGraph,
   detectInternalHousekeeping,
   extractUploadableAttachments,
   extractWorkflowUsage,
+  extractWorkspaceSlug,
   isConnectivityProbe,
   looksLikePascalCannedGreeting,
   looksLikePascalSceneRefusal,
   makePascalId,
+  makeSceneNodeId,
   normalizeCookieHeader,
   parseAgentOutput,
   sha256,
@@ -33,6 +37,7 @@ import {
 } from "./src/protocol.mjs";
 import {
   buildEditorRouterStateTree,
+  buildProjectsRouterStateTree,
   buildSettingsRouterStateTree,
   DEFAULT_SERVER_ACTIONS,
   extractChunkUrlsAndDeployment,
@@ -117,6 +122,12 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
     origin: normalizeOrigin(opts.origin ?? env.PASCAL_WEB_ORIGIN ?? env.PASCAL_API_ORIGIN, DEFAULT_ORIGIN),
     projectId: String(opts.projectId ?? env.PASCAL_WEB_PROJECT_ID ?? "").trim(),
     organizationId: String(opts.organizationId ?? env.PASCAL_WEB_ORG_ID ?? "").trim(),
+    projectPerConversation: parseBoolOption(
+      opts.projectPerConversation,
+      env.PASCAL_WEB_PROJECT_PER_CONVERSATION,
+      true,
+    ),
+    projectNamePrefix: String(opts.projectNamePrefix ?? env.PASCAL_WEB_PROJECT_PREFIX ?? "chat:").trim() || "chat:",
     privateThreads: parseBoolOption(opts.privateThreads, env.PASCAL_WEB_PRIVATE_THREADS, false),
     newThreadPerSession: parseBoolOption(opts.newThreadPerSession, env.PASCAL_WEB_NEW_THREAD_PER_SESSION, true),
     includeThinking: parseBoolOption(opts.includeThinking, env.PASCAL_WEB_INCLUDE_THINKING, true),
@@ -148,6 +159,8 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       projectId: String(md.projectId || defaults.projectId || "").trim(),
       organizationId: String(md.organizationId || defaults.organizationId || "").trim(),
       funding: { source: "pascal" },
+      projectPerConversation: readSwitch("project_per_conversation", defaults.projectPerConversation),
+      projectNamePrefix: defaults.projectNamePrefix,
       privateThreads: readSwitch("private_threads", defaults.privateThreads),
       newThreadPerSession: readSwitch("new_thread_per_session", defaults.newThreadPerSession),
       includeThinking: readSwitch("include_thinking", defaults.includeThinking),
@@ -190,18 +203,15 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       const email = sess.user?.email || sess.user?.name || sess.user?.id || "";
       const userId = sess.user?.id || "";
 
-      const projects = await listWebProjects(origin, cookieHeader, signal, upstreamFetch);
-      const matched = explicitProjectId
-        ? projects.find((p) => (p.projectId || p.id) === explicitProjectId)
-        : projects[0];
-      const resolvedProjectId = explicitProjectId || matched?.projectId || matched?.id || "";
-
-      if (!resolvedProjectId) {
-        return {
-          type: "failed",
-          error:
-            "Signed in, but no Pascal project was found. Open https://editor.pascal.app/ and create at least one project first.",
-        };
+      const projects = await listWebProjects(origin, cookieHeader, signal, upstreamFetch).catch(() => []);
+      if (explicitProjectId && projects.length > 0) {
+        const matched = projects.find((p) => (p.projectId || p.id) === explicitProjectId);
+        if (!matched) {
+          return {
+            type: "failed",
+            error: `Project ${explicitProjectId} was not found in your Pascal account.`,
+          };
+        }
       }
 
       const metadata = {
@@ -244,6 +254,17 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       keysUrl: EDITOR_URL,
       maxConcurrency: 4,
       options: [
+        {
+          key: "project_per_conversation",
+          label: "Create a new Pascal project per conversation",
+          description:
+            "Automatically create a dedicated private Pascal project on editor.pascal.app for each new conversation so parallel chats never hit AI_BUSY locks.",
+          default: defaults.projectPerConversation,
+          labels: { zh: "每个新对话自动创建新项目" },
+          descriptions: {
+            zh: "每个新对话自动在 editor.pascal.app 上创建一个独立私有项目，同对话持续复用，多对话并发互不冲突（避免 AI_BUSY）。",
+          },
+        },
         {
           key: "private_threads",
           label: "Use private AI threads",
@@ -617,22 +638,36 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
         }
         if (id === "refresh-actions") {
           state.clearOriginActions(settings.origin);
-          const pid = await state.resolveProjectId({
-            origin: settings.origin,
-            cookieHeader,
-            accountDefaults: { projectId: settings.projectId },
-            signal: AbortSignal.timeout(15000),
-            upstreamFetch,
-          });
-          const discovered = await state.discoverServerActions({
-            origin: settings.origin,
-            cookieHeader,
-            pagePath: `/editor/${encodeURIComponent(pid)}`,
-            wantedActions: ["appendAiChatUserMessage", "startNewProjectAiThread"],
-            signal: AbortSignal.timeout(15000),
-            upstreamFetch,
-          });
-          const count = Object.keys(discovered.actions || {}).length;
+          await state
+            .discoverServerActions({
+              origin: settings.origin,
+              cookieHeader,
+              pagePath: "/projects",
+              wantedActions: ["createProject", "deleteProject"],
+              signal: AbortSignal.timeout(15000),
+              upstreamFetch,
+            })
+            .catch(() => null);
+          const pid = await state
+            .resolveProjectId({
+              origin: settings.origin,
+              cookieHeader,
+              accountDefaults: { projectId: settings.projectId },
+              signal: AbortSignal.timeout(15000),
+              upstreamFetch,
+            })
+            .catch(() => "");
+          if (pid) {
+            await state.discoverServerActions({
+              origin: settings.origin,
+              cookieHeader,
+              pagePath: `/editor/${encodeURIComponent(pid)}`,
+              wantedActions: ["appendAiChatUserMessage", "startNewProjectAiThread", "loadProjectAiThreadHistory"],
+              signal: AbortSignal.timeout(15000),
+              upstreamFetch,
+            });
+          }
+          const count = Object.keys(state.getOriginActionState(settings.origin).actions || {}).length;
           return {
             message: `Refreshed ${count} Pascal Web Server Action hashes`,
             messages: { zh: `已刷新 ${count} 个 Pascal 网页端 Server Action 哈希` },
@@ -681,10 +716,15 @@ export const _internal = {
   formatTokens,
   normalizeCookieHeader,
   makePascalId,
+  makeSceneNodeId,
+  createEmptyProjectSceneGraph,
+  extractWorkspaceSlug,
+  buildConversationProjectName,
   parseRscActionResponse,
   extractServerReferencesFromJs,
   extractChunkUrlsAndDeployment,
   buildEditorRouterStateTree,
+  buildProjectsRouterStateTree,
   buildSettingsRouterStateTree,
   getWebSession,
   getWebCredits,

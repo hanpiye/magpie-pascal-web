@@ -4,6 +4,8 @@ import path from "node:path";
 
 const MAX_PERSISTED_THREADS = 96;
 const MAX_THREAD_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_PERSISTED_SESSION_PROJECTS = 256;
+const MAX_SESSION_PROJECT_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const LEDGER_VERSION = 1;
 
 function localDateKey(now = new Date()) {
@@ -111,6 +113,7 @@ export class PascalWebLedger {
     this.log = log;
     this.accounts = new Map();
     this.threads = new Map();
+    this.sessionProjects = new Map();
     this.load();
   }
 
@@ -143,6 +146,21 @@ export class PascalWebLedger {
           }
         }
       }
+      if (parsed.sessionProjects && typeof parsed.sessionProjects === "object") {
+        const projCutoff = Date.now() - MAX_SESSION_PROJECT_AGE_MS;
+        for (const [k, v] of Object.entries(parsed.sessionProjects)) {
+          if (
+            typeof k === "string" &&
+            k &&
+            v &&
+            typeof v === "object" &&
+            typeof v.projectId === "string" &&
+            (!v.updatedAt || v.updatedAt >= projCutoff)
+          ) {
+            this.sessionProjects.set(k, v);
+          }
+        }
+      }
     } catch (err) {
       this.log?.("warn", "Failed to load Pascal Web ledger", { error: err?.message || String(err) });
     }
@@ -153,6 +171,12 @@ export class PascalWebLedger {
     for (const [k, v] of this.threads.entries()) {
       if (v?.updatedAt && v.updatedAt < cutoff) {
         this.threads.delete(k);
+      }
+    }
+    const projCutoff = nowMs - MAX_SESSION_PROJECT_AGE_MS;
+    for (const [k, v] of this.sessionProjects.entries()) {
+      if (v?.updatedAt && v.updatedAt < projCutoff) {
+        this.sessionProjects.delete(k);
       }
     }
   }
@@ -169,6 +193,7 @@ export class PascalWebLedger {
         updatedAt: new Date().toISOString(),
         accounts: Object.fromEntries(this.accounts.entries()),
         threads: Object.fromEntries(this.threads.entries()),
+        sessionProjects: Object.fromEntries(this.sessionProjects.entries()),
       };
       const suffix = crypto.randomBytes(4).toString("hex");
       tmpPath = `${this.storagePath}.${process.pid}.${Date.now()}.${suffix}.tmp`;
@@ -291,6 +316,28 @@ export class PascalWebLedger {
   deleteThread(threadKey) {
     if (!threadKey) return;
     if (this.threads.delete(threadKey)) {
+      this.save();
+    }
+  }
+
+  getSessionProject(cacheKey) {
+    return this.sessionProjects.get(cacheKey);
+  }
+
+  setSessionProject(cacheKey, value) {
+    if (!cacheKey || !value?.projectId) return;
+    this.sessionProjects.delete(cacheKey);
+    this.sessionProjects.set(cacheKey, { ...value, updatedAt: Date.now() });
+    while (this.sessionProjects.size > MAX_PERSISTED_SESSION_PROJECTS) {
+      const oldestKey = this.sessionProjects.keys().next().value;
+      this.sessionProjects.delete(oldestKey);
+    }
+    this.save();
+  }
+
+  deleteSessionProject(cacheKey) {
+    if (!cacheKey) return;
+    if (this.sessionProjects.delete(cacheKey)) {
       this.save();
     }
   }

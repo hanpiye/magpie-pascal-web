@@ -24,7 +24,7 @@
 - **原生网页端 Workflow 流式通道**：直接走 `editor.pascal.app` 网页聊天接口（`appendAiChatUserMessage` + `POST /api/ai/scene/workflow`），原生消费 Vercel AI UI Message Stream (`v1`)，实时输出 `thinking_delta` 与 `text_delta`，支持全部 20+ 模型与 4 档 Architect。
 - **支持免费每日积分 & 真实余额显示**：无需付费 API Key 即可使用 Free 账号的每日 150 免费积分（以及 Starter / Pro / Max 套餐额度）；Magpie 用量卡片实时展示账号邮箱、套餐剩余积分、每日免费额度、总余额与会话过期时间。
 - **Server Action 哈希自动发现与自愈**：内置当前 Next.js Server Action 哈希；当 `editor.pascal.app` 发版导致哈希变化时，插件会自动从实时页面脚本抓取最新哈希与 `x-deployment-id` 并无缝重试。
-- **按会话隔离线程 & 增量续传**：每个会话自动分配独立的 `ai_thread_...`（支持开启私密线程模式），同会话多轮仅增量发送新增消息并持久化线程映射，最大化复用服务端提示词缓存。
+- **每对话自动独立项目 & 增量续传**：默认每个新对话自动在 `editor.pascal.app` 上创建一个私有 Pascal 项目（`chat:<工作区> · <首句摘要>`）并持久化映射，同对话多轮自动复用该项目与增量线程，多窗口并发彻底告别 `AI_BUSY` 锁冲突。
 - **本地工具调用桥接（Claude Code / OpenCode / Cline）**：自动注入精简工具目录，将 JSON 决策（及 `<tool_call>` 回退）还原为标准 Anthropic `tool_use` 块；遇 3D 场景助手拒答时自动重试。
 - **原生图片 / PDF 多模态上传**：自动将 Anthropic 请求中的 Base64 图片与 PDF 通过 `/api/projects/{id}/files/uploads` 上传并作为网页聊天附件发送。
 - **断连自动停止**：客户端取消请求时立即调用 `POST /api/ai/scene/workflow/stop`，避免后台继续消耗积分。
@@ -95,6 +95,7 @@ magpie provider test pascal-web
 
 | 开关 Key | 默认值 | 说明 |
 | --- | --- | --- |
+| `project_per_conversation` | `true` | 每个新对话自动在网站创建一个独立私有项目，同对话持续复用，多对话并发不触发 `AI_BUSY` |
 | `private_threads` | `false` | 使用私密 AI 线程，不与网页编辑器主聊天记录混用 |
 | `new_thread_per_session` | `true` | 按会话隔离独立 AI 线程并增量续传 |
 | `include_thinking` | `true` | 流式输出模型思考过程（Anthropic `thinking` 块） |
@@ -109,6 +110,7 @@ magpie provider test pascal-web
 | `origin` | `PASCAL_WEB_ORIGIN` | `https://editor.pascal.app` | Pascal 服务地址 |
 | `projectId` | `PASCAL_WEB_PROJECT_ID` | 自动探测 | 默认用于挂载 AI 线程的项目 ID |
 | `organizationId` | `PASCAL_WEB_ORG_ID` | 空 | 组织 ID（可选） |
+| `projectNamePrefix` | `PASCAL_WEB_PROJECT_PREFIX` | `chat:` | 自动创建新项目时的名称前缀 |
 | `maxContextChars` | `PASCAL_WEB_MAX_CONTEXT_CHARS` | `1800000` | 单轮最大文本字符数 |
 | `fullRecentToolTurns` | `PASCAL_WEB_FULL_RECENT_TOOL_TURNS` | `4` | 新线程回放时完整保留的最近工具返回轮数 |
 

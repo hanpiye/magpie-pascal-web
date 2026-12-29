@@ -1,9 +1,11 @@
-import { makePascalId, sha256 } from "./protocol.mjs";
+import { createEmptyProjectSceneGraph, makePascalId, sha256 } from "./protocol.mjs";
 
 export const DEFAULT_SERVER_ACTIONS = {
   appendAiChatUserMessage: "703300c1704162841fb445ca85942ff6dc07df99ce",
   startNewProjectAiThread: "60fd67f59ec58e01ed6d81a55996e5edbaed871a5f",
   loadProjectAiThreadHistory: "6046d28417eb3dbe6844f06b4a60c1ebc60011d6e0",
+  createProject: "4007d260842fea9cc6de1866a7ae58d429ce8ac904",
+  deleteProject: "4088a6c584cbeadaf2ce5b0b805df17836caad6f96",
   readMyWorkspaceUsage: "40622309d7bd811715fd82abc1dea4d023f3bfc513",
   getMyCreditPools: "0072d4e22284affcd39987334d7d25c71134df498e",
 };
@@ -70,6 +72,26 @@ export function buildSettingsRouterStateTree() {
       null,
       null,
       true,
+    ]),
+  );
+}
+
+export function buildProjectsRouterStateTree() {
+  return encodeURIComponent(
+    JSON.stringify([
+      "",
+      {
+        children: [
+          "projects",
+          { children: ["__PAGE__", {}, null, null, 0] },
+          null,
+          null,
+          4,
+        ],
+      },
+      null,
+      null,
+      24,
     ]),
   );
 }
@@ -573,6 +595,14 @@ export class PascalWebRuntimeState {
         this.threadCache.set(k, v);
       }
     }
+    // key: `${origin}|${cookieHash}|${sessionKey}` -> { projectId, projectName, createdAt }
+    this.sessionProjectCache = new Map();
+    if (ledger?.sessionProjects) {
+      for (const [k, v] of ledger.sessionProjects.entries()) {
+        this.sessionProjectCache.set(k, v);
+      }
+    }
+    this.sessionProjectInFlight = new Map();
     // Active tasks & per-project async locks to avoid concurrent AI_BUSY collisions
     this.inFlightTasks = new Set();
     this.projectLocks = new Map();
@@ -646,7 +676,11 @@ export class PascalWebRuntimeState {
     signal,
     upstreamFetch = globalThis.fetch,
   }) {
-    const pageKind = pagePath.startsWith("/settings") ? "settings" : "editor";
+    const pageKind = pagePath.startsWith("/settings")
+      ? "settings"
+      : pagePath.startsWith("/projects")
+        ? "projects"
+        : "editor";
     const key = `${origin}|${pageKind}`;
     let pending = this.discoveryInFlight.get(key);
     if (!pending) {
@@ -832,6 +866,161 @@ export class PascalWebRuntimeState {
       }
       throw err;
     }
+  }
+
+  async createWebProject({
+    origin,
+    cookieHeader,
+    name,
+    isPrivate = true,
+    sceneGraph = null,
+    signal,
+    upstreamFetch = globalThis.fetch,
+  }) {
+    const graph = sceneGraph || createEmptyProjectSceneGraph();
+    const res = await this.invokeServerAction({
+      origin,
+      cookieHeader,
+      pagePath: "/projects",
+      routerStateTree: buildProjectsRouterStateTree(),
+      actionName: "createProject",
+      args: [
+        {
+          name: String(name || "Untitled project").slice(0, 80),
+          isPrivate: Boolean(isPrivate),
+          sceneGraph: graph,
+        },
+      ],
+      signal,
+      upstreamFetch,
+    });
+    const projectId = res?.data?.id || res?.data?.projectId || "";
+    if (!res?.success || !projectId) {
+      throw makeWebHttpError(
+        502,
+        `createProject failed: ${res?.error || JSON.stringify(res).slice(0, 220)}`,
+      );
+    }
+    this.log("info", "Created new Pascal Web project for conversation", {
+      projectId,
+      name,
+      isPrivate: Boolean(isPrivate),
+    });
+    return { projectId, name, data: res.data };
+  }
+
+  async resolveOrCreateConversationProject({
+    origin,
+    cookieHeader,
+    sessionKey,
+    projectName,
+    headers,
+    accountDefaults = {},
+    createNewPerConversation = true,
+    signal,
+    upstreamFetch = globalThis.fetch,
+  }) {
+    const hdrProject = String(headers?.get?.("x-pascal-project") || "").trim();
+    if (hdrProject) {
+      return { projectId: hdrProject, projectName: null, created: false, isExplicitHeader: true };
+    }
+
+    if (!createNewPerConversation) {
+      const pid = await this.resolveProjectId({
+        origin,
+        cookieHeader,
+        headers,
+        accountDefaults,
+        signal,
+        upstreamFetch,
+      });
+      return { projectId: pid, projectName: null, created: false, isExplicitHeader: false };
+    }
+
+    const cookieHash = sha256(cookieHeader);
+    const cacheKey = `${origin}|${cookieHash}|${sessionKey}`;
+    const cached = this.getCachedSessionProject(cacheKey);
+    if (cached?.projectId) {
+      return {
+        projectId: cached.projectId,
+        projectName: cached.projectName || null,
+        created: false,
+        isExplicitHeader: false,
+      };
+    }
+
+    let pending = this.sessionProjectInFlight.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const created = await this.createWebProject({
+            origin,
+            cookieHeader,
+            name: projectName,
+            isPrivate: true,
+            signal,
+            upstreamFetch,
+          });
+          const entry = {
+            projectId: created.projectId,
+            projectName: created.name,
+            createdAt: Date.now(),
+          };
+          this.setCachedSessionProject(cacheKey, entry);
+          return {
+            projectId: created.projectId,
+            projectName: created.name,
+            created: true,
+            isExplicitHeader: false,
+          };
+        } catch (err) {
+          if (err?.httpStatus === 401 || signal?.aborted) throw err;
+          this.log("warn", "Failed creating dedicated project for conversation; falling back to existing project", {
+            projectName,
+            error: err?.message || String(err),
+          });
+          const fallbackPid = await this.resolveProjectId({
+            origin,
+            cookieHeader,
+            headers,
+            accountDefaults,
+            signal,
+            upstreamFetch,
+          });
+          return {
+            projectId: fallbackPid,
+            projectName: null,
+            created: false,
+            isExplicitHeader: false,
+          };
+        }
+      })().finally(() => {
+        this.sessionProjectInFlight.delete(cacheKey);
+      });
+      this.sessionProjectInFlight.set(cacheKey, pending);
+    }
+    return pending;
+  }
+
+  getCachedSessionProject(cacheKey) {
+    return this.sessionProjectCache.get(cacheKey) ?? this.ledger?.getSessionProject?.(cacheKey);
+  }
+
+  setCachedSessionProject(cacheKey, value) {
+    if (!cacheKey || !value?.projectId) return;
+    this.sessionProjectCache.delete(cacheKey);
+    this.sessionProjectCache.set(cacheKey, value);
+    while (this.sessionProjectCache.size > 256) {
+      const oldest = this.sessionProjectCache.keys().next().value;
+      this.sessionProjectCache.delete(oldest);
+    }
+    this.ledger?.setSessionProject?.(cacheKey, value);
+  }
+
+  deleteCachedSessionProject(cacheKey) {
+    if (!cacheKey) return;
+    this.sessionProjectCache.delete(cacheKey);
+    this.ledger?.deleteSessionProject?.(cacheKey);
   }
 
   async resolveProjectId({

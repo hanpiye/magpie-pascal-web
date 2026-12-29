@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const LOWER_ALNUM = "0123456789abcdefghijklmnopqrstuvwxyz";
 const encoder = new TextEncoder();
 
 export const PRIORITY_TOOLS = [
@@ -37,6 +38,146 @@ export function makePascalId(prefix, len = 16) {
     out += BASE62[bytes[i] % BASE62.length];
   }
   return `${prefix}_${out}`;
+}
+
+// Matches Pascal scene node ID generator `c.$(type)`: `<type>_<16 lowercase alnum chars>`
+export function makeSceneNodeId(type, len = 16) {
+  const bytes = crypto.randomBytes(len);
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    out += LOWER_ALNUM[bytes[i] % LOWER_ALNUM.length];
+  }
+  return `${type}_${out}`;
+}
+
+// Matches Pascal's `createEmptyProjectScene().graph` (bundle module 957852)
+export function createEmptyProjectSceneGraph() {
+  const siteId = makeSceneNodeId("site");
+  const buildingId = makeSceneNodeId("building");
+  const levelId = makeSceneNodeId("level");
+  return {
+    nodes: {
+      [siteId]: {
+        object: "node",
+        id: siteId,
+        type: "site",
+        parentId: null,
+        visible: true,
+        metadata: {},
+        children: [buildingId],
+        polygon: {
+          type: "polygon",
+          points: [
+            [-15, -15],
+            [15, -15],
+            [15, 15],
+            [-15, 15],
+          ],
+        },
+      },
+      [buildingId]: {
+        object: "node",
+        id: buildingId,
+        type: "building",
+        parentId: siteId,
+        visible: true,
+        metadata: {},
+        children: [levelId],
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+      },
+      [levelId]: {
+        object: "node",
+        id: levelId,
+        type: "level",
+        name: "Level 0",
+        parentId: buildingId,
+        visible: true,
+        metadata: {},
+        children: [],
+        level: 0,
+        height: 2.5,
+      },
+    },
+    rootNodeIds: [siteId],
+  };
+}
+
+export function extractWorkspaceSlug(sysText = "", fallbackWorkDir = "") {
+  let rawPath = "";
+  if (sysText) {
+    for (const line of String(sysText).split("\n")) {
+      const trimmed = line.trim().replace(/^[-*]\s+/, "").trim();
+      const match = trimmed.match(
+        /^(?:Primary working directory|Working directory|Current working directory)\s*:\s*(.+)$/i,
+      );
+      if (match?.[1]) {
+        rawPath = match[1].trim();
+        break;
+      }
+    }
+  }
+  if (!rawPath && fallbackWorkDir) {
+    rawPath = String(fallbackWorkDir).trim();
+  }
+  if (!rawPath) return "";
+
+  const cleaned = rawPath
+    .replace(/^['"`]+|['"`]+$/g, "")
+    .trim()
+    .replace(/[\\/]+$/, "");
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned === "~" || cleaned === "$HOME") {
+    return "";
+  }
+  const lower = cleaned.toLowerCase();
+  if (
+    lower === "/" ||
+    lower === "/tmp" ||
+    lower === "/private/tmp" ||
+    lower === "/var/tmp" ||
+    /^\/(?:users|home|applications|etc|usr|var|opt)$/.test(lower) ||
+    /^\/(?:users|home)\/[^/]+$/.test(lower) ||
+    /^[a-z]:(?:[\\/]users(?:[\\/][^\\/]+)?)?$/i.test(cleaned)
+  ) {
+    return "";
+  }
+  const segments = cleaned.split(/[\\/]/).filter(Boolean);
+  const tail = segments[segments.length - 1] || "";
+  return tail
+    .replace(/[\x00-\x1f\x7f/\\]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 32);
+}
+
+export function buildConversationProjectName({
+  prefix = "chat:",
+  workspaceSlug = "",
+  firstUserText = "",
+  now = new Date(),
+} = {}) {
+  const cleanPrefix = String(prefix ?? "chat:").trim();
+  const cleanGoal = String(firstUserText || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 40);
+
+  const cleanWs = String(workspaceSlug || "").trim().slice(0, 28);
+  let label = "";
+  if (cleanWs && cleanGoal) {
+    label = `${cleanWs} · ${cleanGoal}`;
+  } else if (cleanGoal) {
+    label = cleanGoal;
+  } else if (cleanWs) {
+    label = cleanWs;
+  } else {
+    const pad = (n) => String(n).padStart(2, "0");
+    label = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  }
+
+  return `${cleanPrefix}${label}`.slice(0, 80);
 }
 
 /**

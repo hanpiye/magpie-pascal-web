@@ -1,6 +1,7 @@
 import { resolveTargetWorkflow } from "./models.mjs";
 import {
   anthropicErrorResponse,
+  buildConversationProjectName,
   buildToolMetaMap,
   buildWebChatTurnText,
   detectInternalHousekeeping,
@@ -14,6 +15,7 @@ import {
   extractUploadableAttachments,
   extractWorkflowUsage,
   extractWorkspaceContextLines,
+  extractWorkspaceSlug,
   isCompactedContinuation,
   isConnectivityProbe,
   looksLikePascalCannedGreeting,
@@ -403,26 +405,6 @@ async function handleWebWorkflowTurn({
   upstreamFetch,
 }) {
   const cookieHash = sha256(cookieHeader);
-  let projectId;
-  try {
-    projectId = await state.resolveProjectId({
-      origin,
-      cookieHeader,
-      headers,
-      accountDefaults,
-      signal: requestSignal,
-      upstreamFetch,
-    });
-  } catch (err) {
-    const status = err.httpStatus || 400;
-    return anthropicErrorResponse(
-      status,
-      mapStatusToAnthropicErrorType(status, err.pascalCode),
-      err.message,
-      status === 403 ? { "x-magpie-sign-in": "kept" } : {},
-    );
-  }
-
   const allowedToolNames = new Set(
     (Array.isArray(body.tools) ? body.tools : []).map((t) => t?.name).filter(Boolean),
   );
@@ -436,6 +418,7 @@ async function handleWebWorkflowTurn({
     .join("\n\n");
   const clientSystemText = [extractSystemText(body.system), embeddedSystemText].filter(Boolean).join("\n\n");
   const wsContext = extractWorkspaceContextLines(clientSystemText, fallbackWorkDir);
+  const workspaceSlug = extractWorkspaceSlug(clientSystemText, fallbackWorkDir);
 
   const chatMsgs = origMsgs.filter((m) => m?.role !== "system");
   const toolMetaMap = buildToolMetaMap(chatMsgs);
@@ -445,6 +428,37 @@ async function handleWebWorkflowTurn({
 
   const firstMsgFp = sha256(chatMsgs[0] ? extractStableMessageText(chatMsgs[0].content) : "empty");
   const sessionKey = magpieSession ? `${sha256(magpieSession)}:${firstMsgFp}` : firstMsgFp;
+  const conversationProjectName = buildConversationProjectName({
+    prefix: settings.projectNamePrefix,
+    workspaceSlug,
+    firstUserText: earliestUserGoal || latestUserGoal,
+  });
+
+  let projectInfo;
+  try {
+    projectInfo = await state.resolveOrCreateConversationProject({
+      origin,
+      cookieHeader,
+      sessionKey,
+      projectName: conversationProjectName,
+      headers,
+      accountDefaults,
+      createNewPerConversation: Boolean(settings.projectPerConversation),
+      signal: requestSignal,
+      upstreamFetch,
+    });
+  } catch (err) {
+    const status = err.httpStatus || 400;
+    return anthropicErrorResponse(
+      status,
+      mapStatusToAnthropicErrorType(status, err.pascalCode),
+      err.message,
+      status === 403 ? { "x-magpie-sign-in": "kept" } : {},
+    );
+  }
+  const projectId = projectInfo.projectId;
+  const projectJustCreated = Boolean(projectInfo.created);
+
   const isPrivate = Boolean(settings.privateThreads);
   const threadKey = `${origin}|${cookieHash}|${projectId}|${target.modelKey}|${toolsHash}|${isPrivate ? "priv" : "std"}|${sessionKey}`;
   const fallbackThreadKey = `${origin}|${cookieHash}|${projectId}|${target.modelKey}|${toolsHash}|${isPrivate ? "priv" : "std"}|${firstMsgFp}`;
@@ -600,7 +614,7 @@ async function handleWebWorkflowTurn({
     for (let busyAttempt = 0; busyAttempt <= maxBusyRetries; busyAttempt++) {
       try {
         let resolvedThreadId = threadId;
-        if (!resolvedThreadId && !isPrivate && settings.newThreadPerSession) {
+        if (!resolvedThreadId && !isPrivate && settings.newThreadPerSession && !projectJustCreated) {
           try {
             const started = await state.startNewAiThread({
               origin,
@@ -720,6 +734,8 @@ async function handleWebWorkflowTurn({
     ...(target.effort ? { effort: target.effort } : {}),
     ...(target.architectEffort ? { architectEffort: target.architectEffort } : {}),
     projectId,
+    ...(projectInfo.projectName ? { projectName: projectInfo.projectName } : {}),
+    ...(projectJustCreated ? { projectCreated: true } : {}),
     stream: isStream,
     tools: allowedToolNames.size,
     totalMsgs: chatMsgs.length,

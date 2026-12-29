@@ -109,7 +109,7 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.equal(typeof hooks.auth.usage, "function");
   assert.equal(typeof hooks.auth.action, "function");
   assert.equal(hooks.auth.methods.length, 2);
-  assert.equal(hooks.auth.options.length, 6);
+  assert.equal(hooks.auth.options.length, 7);
 
   const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "tok123" } });
   assert.equal(Object.keys(modelsOff).length, _internal.PRIMARY_MODELS.length);
@@ -282,6 +282,18 @@ test("cookie login validation, connectivity probe, local housekeeping, usage car
             personal: { dailyAllowance: 150, freeRemaining: 120 },
           });
         }
+      }
+      if (u.endsWith("/projects") && (!init.method || init.method === "GET")) {
+        return new Response('<script src="/_next/static/immutable/chunks/projects_new.js?dpl=dpl_Fresh12345"></script>', {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (u.includes("projects_new.js")) {
+        return new Response(
+          '(0,b.createServerReference)("cccccccccccccccccccccccccccccccccccccccc",b.callServer,void 0,b.findSourceMapURL,"createProject")',
+          { status: 200, headers: { "content-type": "application/javascript" } },
+        );
       }
       if (u.endsWith("/editor/project_demo") && (!init.method || init.method === "GET")) {
         return new Response('<script src="/_next/static/immutable/chunks/editor_new.js?dpl=dpl_Fresh12345"></script>', {
@@ -938,4 +950,159 @@ test("AI_BUSY auto-recovery, stop-active card action, and per-project request se
   // Also test explicit stop-active card action
   const actionRes = await hooks.auth.action(async () => authObj, null, { id: "stop-active" });
   assert.match(actionRes.message, /Cleared active invocation/);
+});
+
+test("project_per_conversation creates a dedicated private Pascal project per new conversation and reuses it across turns", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pascal-web-per-conv-"));
+  try {
+    const createdProjects = [];
+    const startThreadCalledFor = [];
+    const appendCalledFor = [];
+    let staleCreateHit = false;
+    const FRESH_CREATE_HASH = "dddddddddddddddddddddddddddddddddddddddd";
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith("/projects") && (!init.method || init.method === "GET")) {
+        return new Response('<script src="/_next/static/immutable/chunks/proj_fresh.js?dpl=dpl_Proj99"></script>', {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (u.includes("proj_fresh.js")) {
+        return new Response(
+          `(0,b.createServerReference)("${FRESH_CREATE_HASH}",b.callServer,void 0,b.findSourceMapURL,"createProject")`,
+          { status: 200, headers: { "content-type": "application/javascript" } },
+        );
+      }
+      if (u.endsWith("/projects") && init.method === "POST") {
+        const action = init.headers?.["Next-Action"];
+        if (action === _internal.DEFAULT_SERVER_ACTIONS.createProject && !staleCreateHit) {
+          staleCreateHit = true;
+          return new Response("Failed to find Server Action", { status: 404 });
+        }
+        assert.equal(action, FRESH_CREATE_HASH);
+        const [arg] = JSON.parse(init.body);
+        assert.equal(arg.isPrivate, true);
+        assert.equal(arg.sceneGraph.rootNodeIds.length, 1);
+        const siteId = arg.sceneGraph.rootNodeIds[0];
+        assert.match(siteId, /^site_[a-z0-9]{16}$/);
+        const bId = arg.sceneGraph.nodes[siteId].children[0];
+        assert.match(bId, /^building_[a-z0-9]{16}$/);
+        const lId = arg.sceneGraph.nodes[bId].children[0];
+        assert.match(lId, /^level_[a-z0-9]{16}$/);
+        assert.equal(arg.sceneGraph.nodes[lId].height, 2.5);
+
+        const newId = `project_conv_${createdProjects.length + 1}`;
+        createdProjects.push({ id: newId, name: arg.name });
+        return makeRscResponse({ success: true, data: { id: newId, name: arg.name } });
+      }
+      if (u.includes("/editor/") && init.method === "POST") {
+        const pid = u.split("/editor/")[1];
+        const action = init.headers?.["Next-Action"];
+        if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+          startThreadCalledFor.push(pid);
+          return makeRscResponse({ success: true, threadId: `ai_thread_${pid}`, created: true });
+        }
+        if (action === _internal.DEFAULT_SERVER_ACTIONS.appendAiChatUserMessage) {
+          const args = JSON.parse(init.body);
+          appendCalledFor.push({ pid, opts: args[2], text: args[1].parts[0].text });
+          return makeRscResponse({
+            success: true,
+            invocationId: `ai_inv_${appendCalledFor.length}`,
+            threadId: args[2]?.threadId || `ai_thread_${pid}`,
+            isPrivate: false,
+          });
+        }
+      }
+      if (u.endsWith("/api/ai/scene/workflow")) {
+        const payload = JSON.parse(init.body);
+        return new Response(
+          makeSseStream([
+            { type: "text-delta", delta: `Reply from ${payload.projectId}` },
+            {
+              type: "data-invocation-summary",
+              data: { credits: 0.02, finishReason: "stop", totalUsage: { inputTokens: 100, outputTokens: 10 } },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+    };
+
+    const hooks = await PascalWebAuthPlugin(
+      {
+        directory: dir,
+        magpie: makeMockMagpie({
+          project_per_conversation: true,
+          new_thread_per_session: true,
+        }),
+      },
+      { _fetch: mockFetch },
+    );
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "tok_per_conv" }));
+
+    // 1. Conversation A Turn 1 -> creates project_conv_1 (with stale-hash self-healing!)
+    const a1 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": "sess-A", "x-magpie-work-dir": "D:\\Desktop\\my-repo" },
+      body: JSON.stringify({
+        model: "claude-opus-5-6",
+        stream: false,
+        messages: [{ role: "user", content: "Fix auth token refresh" }],
+      }),
+    });
+    assert.equal(a1.status, 200);
+    assert.equal((await a1.json()).content[0].text, "Reply from project_conv_1");
+    assert.equal(staleCreateHit, true);
+    assert.equal(createdProjects.length, 1);
+    assert.equal(createdProjects[0].name, "chat:my-repo · Fix auth token refresh");
+    // Brand-new project skips redundant startNewProjectAiThread
+    assert.equal(startThreadCalledFor.length, 0);
+
+    // 2. Conversation A Turn 2 -> reuses project_conv_1 & continues thread incrementally
+    const a2 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": "sess-A", "x-magpie-work-dir": "D:\\Desktop\\my-repo" },
+      body: JSON.stringify({
+        model: "claude-opus-5-6",
+        stream: false,
+        messages: [
+          { role: "user", content: "Fix auth token refresh" },
+          { role: "assistant", content: "Reply from project_conv_1" },
+          { role: "user", content: "Now add unit tests" },
+        ],
+      }),
+    });
+    assert.equal(a2.status, 200);
+    assert.equal((await a2.json()).content[0].text, "Reply from project_conv_1");
+    assert.equal(createdProjects.length, 1);
+    assert.equal(appendCalledFor[1].pid, "project_conv_1");
+    assert.equal(appendCalledFor[1].opts.continueThread, true);
+    assert.equal(appendCalledFor[1].text, "Now add unit tests");
+
+    // 3. Conversation B (new session) -> creates project_conv_2
+    const b1 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": "sess-B" },
+      body: JSON.stringify({
+        model: "gemini-helium",
+        stream: false,
+        messages: [{ role: "user", content: "Explain React Flight" }],
+      }),
+    });
+    assert.equal(b1.status, 200);
+    assert.equal((await b1.json()).content[0].text, "Reply from project_conv_2");
+    assert.equal(createdProjects.length, 2);
+    assert.equal(createdProjects[1].name, "chat:Explain React Flight");
+
+    // 4. Verify sessionProjects persisted to ledger file
+    const persisted = JSON.parse(readFileSync(join(dir, "pascal-web-ledger.json"), "utf8"));
+    assert.equal(Object.keys(persisted.sessionProjects).length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
