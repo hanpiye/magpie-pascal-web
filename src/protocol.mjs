@@ -534,11 +534,21 @@ export function messageHasToolResult(msg) {
   return msg.content.some((b) => b && b.type === "tool_result");
 }
 
+export function compactLargeToolOutput(text, maxChars = 32000) {
+  const s = String(text || "");
+  if (!maxChars || s.length <= maxChars) return s;
+  const headLen = Math.floor(maxChars * 0.6);
+  const tailLen = Math.max(800, Math.floor(maxChars * 0.35));
+  const omitted = Math.max(0, s.length - headLen - tailLen);
+  return `${s.slice(0, headLen)}\n\n...[omitted ${omitted} middle chars of ${s.length} total to keep context fast and prevent upstream timeouts]...\n\n${s.slice(-tailLen)}`;
+}
+
 export function formatDialogueMessage(msg, hasTools, opts = {}) {
   const {
     compactOldAssistant = false,
     toolMetaMap = null,
     digestOnly = false,
+    maxToolResultChars = 32000,
   } = opts;
   const role = msg?.role === "assistant" ? "assistant" : "user";
   const content = msg?.content;
@@ -591,12 +601,17 @@ export function formatDialogueMessage(msg, hasTools, opts = {}) {
     if (digestOnly) {
       const lines = entries.map((e) => {
         if (!e.isTool) return e.body.slice(0, 200);
-        const preview = e.body.replace(/\s+/g, " ").trim().slice(0, 140);
-        return `${e.header}(${e.origChars} chars) ${preview}${e.origChars > 140 ? "..." : ""}`;
+        const preview = e.body.replace(/\s+/g, " ").trim().slice(0, 160);
+        return `${e.header}(${e.origChars} chars) ${preview}${e.origChars > 160 ? "..." : ""}`;
       });
       return { role, content: lines.join("\n") };
     }
-    return { role, content: entries.map((e) => `${e.header}${e.body}`).join("\n") };
+    return {
+      role,
+      content: entries
+        .map((e) => `${e.header}${e.isTool ? compactLargeToolOutput(e.body, maxToolResultChars) : e.body}`)
+        .join("\n"),
+    };
   }
 
   return {
@@ -815,7 +830,8 @@ export function buildWebChatTurnText({
   extraHint = "",
   rawPassthrough = false,
   injectToolCatalog = false,
-  fullRecentToolTurns = 4,
+  fullRecentToolTurns = 2,
+  maxToolResultChars = 32000,
   maxChars = 1800000,
 }) {
   const optsInjectToolCatalog = Boolean(injectToolCatalog);
@@ -845,7 +861,7 @@ export function buildWebChatTurnText({
   for (let i = startIdx; i < chatMsgs.length; i++) {
     if (messageHasToolResult(chatMsgs[i])) toolIndices.push(i);
   }
-  const fullToolSet = new Set(toolIndices.slice(-Math.max(4, fullRecentToolTurns)));
+  const fullToolSet = new Set(toolIndices.slice(-Math.max(1, fullRecentToolTurns)));
 
   const parts = [];
   for (let offset = 0; offset < slice.length; offset++) {
@@ -857,6 +873,7 @@ export function buildWebChatTurnText({
     const formatted = formatDialogueMessage(m, hasTools, {
       compactOldAssistant: isOlderAsst,
       digestOnly: isTool && !isRecentTool,
+      maxToolResultChars: slice.length === 1 ? Math.max(maxToolResultChars, 40000) : maxToolResultChars,
       toolMetaMap,
     });
     if (!formatted.content) continue;

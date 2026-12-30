@@ -1,5 +1,5 @@
 export const PROVIDER = "pascal-web";
-export const PLUGIN_VERSION = "0.3.2";
+export const PLUGIN_VERSION = "0.3.3";
 export const DEFAULT_ORIGIN = "https://editor.pascal.app";
 export const ANTHROPIC_NPM = "@ai-sdk/anthropic";
 
@@ -460,7 +460,7 @@ export function clampEffortForModel(requestedEffort, spec) {
   if (levels.includes(raw)) return raw;
 
   // Normalize synonyms and clamp to the nearest level supported by this Pascal model.
-  if (raw === "none" || raw === "off") {
+  if (raw === "none" || raw === "off" || raw === "disabled") {
     if (levels.includes("off")) return "off";
     return levels[0];
   }

@@ -30,6 +30,32 @@ export function makeWebHttpError(status, message, code = "") {
   return err;
 }
 
+export function isRetryableTransientError(err) {
+  if (!err) return false;
+  const status = err.httpStatus || 0;
+  if (status === 400 || status === 401 || status === 402 || status === 403 || status === 404) {
+    return false;
+  }
+  const code = String(err.code || err.cause?.code || err.pascalCode || "").toUpperCase();
+  const msg = String(err.message || "");
+  if (
+    /^(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/.test(
+      code,
+    )
+  ) {
+    return true;
+  }
+  if (status === 500 || status === 502 || status === 503 || status === 504 || status === 529) {
+    return true;
+  }
+  if (status === 409 && /invocation is no longer active/i.test(msg)) {
+    return true;
+  }
+  return /econnreset|etimedout|epipe|socket connection was closed|socket hang up|fetch failed|network error|terminated|stream was idle|resource usage could not be saved|temporarily unavailable|overloaded|upstream.*timeout|bad gateway|gateway timeout/i.test(
+    msg,
+  );
+}
+
 export function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("aborted"));
@@ -765,6 +791,7 @@ export class PascalWebRuntimeState {
     routerStateTree,
     actionName,
     args,
+    retryDelayMs = 600,
     signal,
     upstreamFetch = globalThis.fetch,
   }) {
@@ -780,7 +807,7 @@ export class PascalWebRuntimeState {
       });
     }
 
-    const doCall = async () => {
+    const doCallOnce = async () => {
       const cur = this.getOriginActionState(origin);
       const hash = cur.actions[actionName];
       if (!hash) {
@@ -842,6 +869,35 @@ export class PascalWebRuntimeState {
         throw err;
       }
       return parsed;
+    };
+
+    const doCall = async () => {
+      const maxNetRetries = 2;
+      for (let attempt = 0; attempt <= maxNetRetries; attempt++) {
+        try {
+          return await doCallOnce();
+        } catch (err) {
+          const isNetOrGateway =
+            !err?.isStaleAction &&
+            !signal?.aborted &&
+            (err?.httpStatus === 502 ||
+              err?.httpStatus === 503 ||
+              err?.httpStatus === 504 ||
+              (!err?.httpStatus && isRetryableTransientError(err)));
+          if (isNetOrGateway && attempt < maxNetRetries) {
+            this.log("warn", "Transient error on Pascal Server Action; retrying", {
+              actionName,
+              attempt: attempt + 1,
+              error: err?.message || String(err),
+            });
+            if (retryDelayMs > 0) {
+              await sleep(retryDelayMs * (attempt + 1), signal);
+            }
+            continue;
+          }
+          throw err;
+        }
+      }
     };
 
     try {

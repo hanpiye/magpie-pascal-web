@@ -34,6 +34,7 @@ import {
 import {
   getWebCredits,
   getWebSession,
+  isRetryableTransientError,
   makeWebHeaders,
   makeWebHttpError,
   sleep,
@@ -186,6 +187,8 @@ async function consumeWorkflowSse({
   emit,
   onPing,
   pingIntervalMs,
+  resumeBackoffMs = 500,
+  maxResumeAttempts = 6,
   signal,
   upstreamFetch,
   log,
@@ -445,14 +448,51 @@ async function consumeWorkflowSse({
   };
 
   const workflowRunId = upstream.headers?.get?.("x-workflow-run-id") || "";
-  await drainResponse(upstream);
+  let transportError = null;
 
-  // If the SSE connection dropped prematurely before `finish`/`[DONE]`, attempt 1 reconnect using x-workflow-run-id
-  if (!sawDoneOrFinish && !streamError && workflowRunId && !signal?.aborted) {
+  try {
+    await drainResponse(upstream);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    transportError = err;
+    log?.("warn", "Pascal Web SSE stream interrupted mid-turn; will attempt durable workflow resume", {
+      workflowRunId: workflowRunId || null,
+      chunkIndex,
+      error: err?.message || String(err),
+    });
+  }
+
+  // Durable workflow stream resume loop:
+  // Handles BOTH graceful premature stream EOFs AND mid-stream ECONNRESET / socket drops /
+  // proxy hiccups by reconnecting to `/api/ai/scene/{workflowRunId}/stream?startIndex={chunkIndex}`
+  // with exponential backoff (matching Pascal's own WorkflowChatTransport behavior).
+  let resumeAttempt = 0;
+  let consecutiveNoProgress = 0;
+  while (
+    !sawDoneOrFinish &&
+    !streamError &&
+    workflowRunId &&
+    !signal?.aborted &&
+    resumeAttempt < maxResumeAttempts
+  ) {
+    resumeAttempt += 1;
+    const prevChunkIndex = chunkIndex;
+    const backoffMs =
+      transportError || resumeAttempt > 1
+        ? Math.min(8000, Math.max(0, resumeBackoffMs) * 2 ** Math.min(4, resumeAttempt - 1))
+        : 0;
+    if (backoffMs > 0) {
+      if (onPing) onPing();
+      await sleep(backoffMs, signal);
+    }
+
     try {
-      log?.("info", "Pascal Web SSE ended before finish; attempting stream resume", {
+      log?.("info", "Resuming Pascal Web durable workflow stream", {
         workflowRunId,
         startIndex: chunkIndex,
+        attempt: resumeAttempt,
+        maxAttempts: maxResumeAttempts,
+        hadTransportError: Boolean(transportError),
       });
       const resumeResp = await upstreamFetch(
         `${origin}/api/ai/scene/${encodeURIComponent(workflowRunId)}/stream?startIndex=${chunkIndex}`,
@@ -470,16 +510,43 @@ async function consumeWorkflowSse({
         },
       );
       if (resumeResp.ok) {
+        transportError = null;
         await drainResponse(resumeResp);
+        if (chunkIndex > prevChunkIndex) {
+          consecutiveNoProgress = 0;
+        } else {
+          consecutiveNoProgress += 1;
+          if (!sawDoneOrFinish && consecutiveNoProgress >= 3) {
+            break;
+          }
+        }
       } else {
         await resumeResp.body?.cancel().catch(() => {});
+        const retryableStatus =
+          resumeResp.status === 429 ||
+          resumeResp.status === 500 ||
+          resumeResp.status === 502 ||
+          resumeResp.status === 503 ||
+          resumeResp.status === 504;
+        transportError = makeWebHttpError(
+          resumeResp.status,
+          `Workflow stream resume failed (HTTP ${resumeResp.status})`,
+        );
+        if (!retryableStatus) {
+          break;
+        }
       }
     } catch (resumeErr) {
-      if (!signal?.aborted) {
-        log?.("warn", "Failed to resume Pascal Web workflow stream", {
-          workflowRunId,
-          error: resumeErr?.message || String(resumeErr),
-        });
+      if (signal?.aborted) throw resumeErr;
+      transportError = resumeErr;
+      log?.("warn", "Pascal Web workflow stream resume attempt failed", {
+        workflowRunId,
+        startIndex: chunkIndex,
+        attempt: resumeAttempt,
+        error: resumeErr?.message || String(resumeErr),
+      });
+      if (!isRetryableTransientError(resumeErr)) {
+        break;
       }
     }
   }
@@ -490,6 +557,29 @@ async function consumeWorkflowSse({
     const status = isQuota ? 402 : 502;
     const err = makeWebHttpError(status, `[Pascal Web] ${streamError.message}`, streamError.code);
     err.anthropicType = mapStatusToAnthropicErrorType(status, streamError.code);
+    err.liveIdx = liveIdx;
+    err.isRetryableStreamError = !isQuota && isRetryableTransientError(err);
+    throw err;
+  }
+
+  // If the stream died with a transport error and never completed (no finish / no summary),
+  // surface a retryable 502 so runToCompletion can cleanly retry when nothing was streamed yet.
+  if (transportError && !sawDoneOrFinish && !invocationSummary) {
+    closeLiveBlk();
+    const msg = transportError?.message || "Pascal Web workflow stream disconnected";
+    const err = makeWebHttpError(502, msg, transportError?.pascalCode || "stream_disconnected");
+    err.anthropicType = "api_error";
+    err.liveIdx = liveIdx;
+    err.isRetryableStreamError = true;
+    throw err;
+  }
+
+  if (!sawDoneOrFinish && !invocationSummary && !streamedText && !streamedThinking) {
+    closeLiveBlk();
+    const err = makeWebHttpError(502, "Pascal Web workflow stream closed before any output", "empty_stream");
+    err.anthropicType = "api_error";
+    err.liveIdx = liveIdx;
+    err.isRetryableStreamError = true;
     throw err;
   }
 
@@ -773,6 +863,7 @@ async function handleWebWorkflowTurn({
       rawPassthrough,
       injectToolCatalog: !rawPassthrough && injectToolCatalog,
       fullRecentToolTurns: settings.fullRecentToolTurns,
+      maxToolResultChars: settings.maxToolResultChars,
       maxChars: settings.maxContextChars,
     });
     const usedToolsOnTurn = Boolean(
@@ -886,11 +977,7 @@ async function handleWebWorkflowTurn({
         });
         break;
       } catch (err) {
-        const isTransient =
-          err?.httpStatus === 500 ||
-          err?.httpStatus === 502 ||
-          err?.httpStatus === 503 ||
-          (err?.httpStatus === 409 && /invocation is no longer active/i.test(err?.message || ""));
+        const isTransient = isRetryableTransientError(err);
 
         // Always stop the failed/dead invocation so it cannot leave the project locked
         void stopWorkflowRun(
@@ -905,7 +992,7 @@ async function handleWebWorkflowTurn({
 
         if (isTransient && wfAttempt < maxWorkflowAttempts - 1 && !controller.signal.aborted) {
           state.log("warn", "Transient error opening Pascal Web workflow stream; minting fresh invocation to retry", {
-            status: err.httpStatus,
+            status: err.httpStatus || null,
             attempt: wfAttempt + 1,
             error: err.message,
           });
@@ -1013,30 +1100,128 @@ async function handleWebWorkflowTurn({
       target.modelId !== "gpt-6-luna" &&
       target.effort !== "off";
 
+    // Real timer-based SSE heartbeat so Codex/Magpie never times out during long silent
+    // thinking phases (60-180s), stream resume backoff, or automatic retries.
+    let heartbeatTimer = null;
+    if (onPing && settings.pingIntervalMs > 0) {
+      heartbeatTimer = setInterval(() => {
+        if (!controller.signal.aborted) {
+          try {
+            onPing();
+          } catch {}
+        }
+      }, settings.pingIntervalMs);
+      heartbeatTimer.unref?.();
+    }
+
+    try {
     let current = preOpened;
-    let outcome = await consumeWorkflowSse({
-      upstream: current.upstream,
-      origin,
-      cookieHeader,
-      projectId,
-      threadId: current.threadId,
-      invocationId: current.invocationId,
-      allowLiveStream,
-      deferLiveUntilConfirmed: deferLive,
-      toolAwareStream: Boolean(current.usedToolsOnTurn),
-      includeThinking: settings.includeThinking,
-      emit,
-      onPing,
-      pingIntervalMs: settings.pingIntervalMs,
-      signal: controller.signal,
-      upstreamFetch,
-      log: state.log,
-    });
+    let outcome = null;
+    let retried = false;
+    let transientStreamRetries = 0;
+    const maxTransientStreamRetries = 2;
+
+    const consumeWithTransientRetry = async ({
+      turn,
+      deferLiveFlag,
+      allowLiveFlag = allowLiveStream,
+      emitFn = emit,
+      retryOpts,
+    }) => {
+      let activeTurn = turn;
+      while (true) {
+        try {
+          const out = await consumeWorkflowSse({
+            upstream: activeTurn.upstream,
+            origin,
+            cookieHeader,
+            projectId,
+            threadId: activeTurn.threadId,
+            invocationId: activeTurn.invocationId,
+            allowLiveStream: allowLiveFlag,
+            deferLiveUntilConfirmed: deferLiveFlag,
+            toolAwareStream: Boolean(activeTurn.usedToolsOnTurn),
+            includeThinking: settings.includeThinking,
+            emit: emitFn,
+            onPing,
+            pingIntervalMs: settings.pingIntervalMs,
+            resumeBackoffMs: settings.resumeBackoffMs,
+            signal: controller.signal,
+            upstreamFetch,
+            log: state.log,
+          });
+          return { turn: activeTurn, outcome: out };
+        } catch (err) {
+          // Stop any stuck upstream invocation so it never leaves the project locked (AI_BUSY)
+          if (activeTurn?.threadId && activeTurn?.invocationId) {
+            void stopWorkflowRun(
+              origin,
+              cookieHeader,
+              {
+                projectId,
+                threadId: activeTurn.threadId,
+                invocationId: activeTurn.invocationId,
+                segmentId: activeTurn.segmentId,
+                reason: "stream_error_abort",
+              },
+              state.log,
+              upstreamFetch,
+            );
+          }
+          taskTracker.invocationId = null;
+          taskTracker.segmentId = null;
+
+          const canTransparentRetry =
+            !controller.signal.aborted &&
+            (err?.liveIdx ?? 0) === 0 &&
+            (err?.isRetryableStreamError || isRetryableTransientError(err)) &&
+            transientStreamRetries < maxTransientStreamRetries;
+
+          if (!canTransparentRetry) {
+            throw err;
+          }
+
+          transientStreamRetries += 1;
+          retried = true;
+          state.log("warn", "Transient Pascal Web stream failure before output; retrying seamlessly on fresh thread", {
+            retry: transientStreamRetries,
+            maxRetries: maxTransientStreamRetries,
+            model: target.modelKey,
+            error: err?.message || String(err),
+          });
+          if (onPing) onPing();
+          await sleep(settings.transient5xxMs, controller.signal);
+
+          activeTurn = await launchOneTurn({
+            threadId: null,
+            startIdx: 0,
+            newThread: true,
+            includeAttachments: false,
+            forceFreshThread: true,
+            rawPassthrough: retryOpts.rawPassthrough,
+            injectToolCatalog: retryOpts.injectToolCatalog,
+            extraHint: retryOpts.extraHint || "",
+          });
+        }
+      }
+    };
+
+    {
+      const res = await consumeWithTransientRetry({
+        turn: current,
+        deferLiveFlag: deferLive,
+        retryOpts: {
+          rawPassthrough: !hasTools || !hasCodingIntent,
+          injectToolCatalog: hasTools && hasCodingIntent,
+        },
+      });
+      current = res.turn;
+      outcome = res.outcome;
+    }
     if (controller.signal.aborted) return null;
 
     let activeAllowedTools = current.usedToolsOnTurn ? allowedToolNames : null;
     let parsed = parseAgentOutput(outcome.outputText || "", activeAllowedTools);
-    let retried = false;
     let stage1Escalated = false;
     let stage1Retries = 0;
 
@@ -1111,25 +1296,16 @@ async function handleWebWorkflowTurn({
         injectToolCatalog: nextInjectTools,
         extraHint: "",
       });
-      current = retryTurn;
-      outcome = await consumeWorkflowSse({
-        upstream: current.upstream,
-        origin,
-        cookieHeader,
-        projectId,
-        threadId: current.threadId,
-        invocationId: current.invocationId,
-        allowLiveStream,
-        deferLiveUntilConfirmed: isFinalRetry ? false : deferLive,
-        toolAwareStream: Boolean(current.usedToolsOnTurn),
-        includeThinking: settings.includeThinking,
-        emit,
-        onPing,
-        pingIntervalMs: settings.pingIntervalMs,
-        signal: controller.signal,
-        upstreamFetch,
-        log: state.log,
+      const res = await consumeWithTransientRetry({
+        turn: retryTurn,
+        deferLiveFlag: isFinalRetry ? false : deferLive,
+        retryOpts: {
+          rawPassthrough: useRawPassthrough,
+          injectToolCatalog: nextInjectTools,
+        },
       });
+      current = res.turn;
+      outcome = res.outcome;
       if (controller.signal.aborted) return null;
       activeAllowedTools = current.usedToolsOnTurn ? allowedToolNames : null;
       parsed = parseAgentOutput(outcome.outputText || "", activeAllowedTools);
@@ -1163,25 +1339,18 @@ async function handleWebWorkflowTurn({
         extraHint:
           `Reminder: the external local CLI executes any <tool_call>{"name":"ToolName","input":{...}}</tool_call> text block on the user's machine (available tools include: ${topTools}). Do NOT check Pascal cloud project files or refuse for lacking native local tools — emit <tool_call>...</tool_call> now.`,
       });
-      current = retryTurn;
-      outcome = await consumeWorkflowSse({
-        upstream: current.upstream,
-        origin,
-        cookieHeader,
-        projectId,
-        threadId: current.threadId,
-        invocationId: current.invocationId,
-        allowLiveStream: false,
-        deferLiveUntilConfirmed: false,
-        toolAwareStream: false,
-        includeThinking: settings.includeThinking,
-        emit: null,
-        onPing,
-        pingIntervalMs: settings.pingIntervalMs,
-        signal: controller.signal,
-        upstreamFetch,
-        log: state.log,
+      const res = await consumeWithTransientRetry({
+        turn: retryTurn,
+        deferLiveFlag: false,
+        allowLiveFlag: false,
+        emitFn: null,
+        retryOpts: {
+          rawPassthrough: false,
+          injectToolCatalog: true,
+        },
       });
+      current = res.turn;
+      outcome = res.outcome;
       if (controller.signal.aborted) return null;
       activeAllowedTools = current.usedToolsOnTurn ? allowedToolNames : null;
       parsed = parseAgentOutput(outcome.outputText || "", activeAllowedTools);
@@ -1272,6 +1441,7 @@ async function handleWebWorkflowTurn({
       deltaMode: !isNewThread,
       liveStreamed: outcome.liveIdx > 0,
       ...(retried ? { retried: true } : {}),
+      ...(transientStreamRetries > 0 ? { transientStreamRetries } : {}),
       ...(stage1Escalated ? { stage1Escalated: true, stage1Retries } : {}),
     });
 
@@ -1284,6 +1454,12 @@ async function handleWebWorkflowTurn({
       anthropicUsage: usageInfo.anthropicUsage,
       streamedAlready,
     };
+    } finally {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    }
   }
 
   if (!isStream) {

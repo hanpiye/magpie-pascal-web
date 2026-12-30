@@ -19,6 +19,7 @@ import {
   buildConversationProjectName,
   buildWebChatInstructions,
   buildWebChatTurnText,
+  compactLargeToolOutput,
   createEmptyProjectSceneGraph,
   detectInternalHousekeeping,
   extractUploadableAttachments,
@@ -48,6 +49,7 @@ import {
   getWebCredits,
   getWebSession,
   isAutoCreatedProjectName,
+  isRetryableTransientError,
   listWebAiModels,
   listWebProjects,
   parseRscActionResponse,
@@ -149,11 +151,13 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
     autoRecoverBusy: parseBoolOption(opts.autoRecoverBusy, env.PASCAL_WEB_AUTO_RECOVER_BUSY, true),
     showAllModels: parseBoolOption(opts.showAllModels, env.PASCAL_WEB_SHOW_ALL_MODELS, false),
     maxContextChars: parseNumberOption(opts.maxContextChars, env.PASCAL_WEB_MAX_CONTEXT_CHARS, 1800000, 32000),
-    fullRecentToolTurns: parseNumberOption(opts.fullRecentToolTurns, env.PASCAL_WEB_FULL_RECENT_TOOL_TURNS, 4, 1),
-    pingIntervalMs: parseNumberOption(opts.pingIntervalMs, undefined, 3000, 1),
+    fullRecentToolTurns: parseNumberOption(opts.fullRecentToolTurns, env.PASCAL_WEB_FULL_RECENT_TOOL_TURNS, 2, 1),
+    maxToolResultChars: parseNumberOption(opts.maxToolResultChars, env.PASCAL_WEB_MAX_TOOL_RESULT_CHARS, 32000, 4000),
+    pingIntervalMs: parseNumberOption(opts.pingIntervalMs, undefined, 5000, 1),
     busyRetryMs: parseNumberOption(opts.busyRetryMs, undefined, 1500, 1),
     transient5xxMs: parseNumberOption(opts.transient5xxMs, undefined, 2000, 1),
     stage1RetryMs: parseNumberOption(opts.stage1RetryMs, undefined, 350, 0),
+    resumeBackoffMs: parseNumberOption(opts.resumeBackoffMs, undefined, 500, 0),
   };
 
   const readSwitch = (key, fallback) => {
@@ -181,10 +185,12 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
       autoRecoverBusy: readSwitch("auto_recover_busy", defaults.autoRecoverBusy),
       maxContextChars: defaults.maxContextChars,
       fullRecentToolTurns: defaults.fullRecentToolTurns,
+      maxToolResultChars: defaults.maxToolResultChars,
       pingIntervalMs: defaults.pingIntervalMs,
       busyRetryMs: defaults.busyRetryMs,
       transient5xxMs: defaults.transient5xxMs,
       stage1RetryMs: defaults.stage1RetryMs,
+      resumeBackoffMs: defaults.resumeBackoffMs,
     };
   };
 
@@ -797,10 +803,12 @@ export const _internal = {
   buildAnthropicUsage,
   buildWebChatInstructions,
   buildWebChatTurnText,
+  compactLargeToolOutput,
   detectInternalHousekeeping,
   extractUploadableAttachments,
   extractWorkflowUsage,
   isConnectivityProbe,
+  isRetryableTransientError,
   isTrivialShortGreeting,
   looksLikePascalCannedGreeting,
   looksLikePascalSceneRefusal,

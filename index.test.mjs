@@ -2067,3 +2067,205 @@ test("v0.3.2: intercepts Codex predictions with tools>=1, prioritizes exec_comma
   assert.ok(appendedTexts[2].includes("- exec_command("));
   assert.ok(appendedTexts[2].includes('<tool_call>{"name":"exec_command","input":{"cmd":"ls"}}</tool_call>'));
 });
+
+test("v0.3.3: survives mid-stream ECONNRESET via multi-attempt durable resume, auto-retries 90s idle / DB save errors with timer heartbeats, and compacts huge tool outputs", async () => {
+  // 1. Huge tool output compaction preserves both head and tail
+  const hugeLog = `HEADER_START\n${"x".repeat(55000)}\nTAIL_ERROR_LINE`;
+  const compacted = _internal.compactLargeToolOutput(hugeLog, 10000);
+  assert.ok(compacted.length < 11000);
+  assert.ok(compacted.startsWith("HEADER_START\n"));
+  assert.ok(compacted.endsWith("TAIL_ERROR_LINE"));
+  assert.ok(compacted.includes("omitted"));
+
+  // 2. Mid-stream ECONNRESET -> resume attempt 1 hits 503 -> resume attempt 2 finishes seamlessly!
+  let resumeCalls = 0;
+  let appendAttempts = 0;
+  const mockResume = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_res") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: "ai_thread_res", created: true });
+      }
+      appendAttempts += 1;
+      if (appendAttempts === 1) {
+        throw new Error("ECONNRESET: The socket connection was closed unexpectedly.");
+      }
+      return makeRscResponse({
+        success: true,
+        invocationId: "ai_inv_res",
+        threadId: "ai_thread_res",
+        isPrivate: false,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      let step = 0;
+      const enc = new TextEncoder();
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            step += 1;
+            if (step === 1) {
+              controller.enqueue(enc.encode('data: {"type":"reasoning-delta","delta":"Thinking..."}\n\n'));
+            } else if (step === 2) {
+              controller.enqueue(enc.encode('data: {"type":"text-delta","delta":"Part A "}\n\n'));
+            } else {
+              // Simulate sudden TCP/proxy socket reset AFTER 2 chunks were already streamed!
+              controller.error(new Error("ECONNRESET: The socket connection was closed unexpectedly."));
+            }
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "text/event-stream",
+            "x-workflow-run-id": "wrun_econn_1",
+          },
+        },
+      );
+    }
+    if (u.includes("/api/ai/scene/wrun_econn_1/stream?startIndex=2")) {
+      resumeCalls += 1;
+      if (resumeCalls === 1) {
+        return new Response("Bad Gateway", { status: 503 });
+      }
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: "Part B!" },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 0.4,
+              finishReason: "stop",
+              model: { provider: "google", modelId: "gemini-4-neon" },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 25000, outputTokens: 50 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooksRes = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({ new_thread_per_session: true, strict_model_routing: true, include_thinking: true }) },
+    { _fetch: mockResume, projectId: "project_res", resumeBackoffMs: 1, transient5xxMs: 1 },
+  );
+  const loadedRes = await hooksRes.auth.loader(async () => ({ type: "api", key: "tok_res" }));
+  const rRes = await loadedRes.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "gemini-4-neon",
+      stream: true,
+      messages: [{ role: "user", content: "Explain TCP keepalive" }],
+    }),
+  });
+  assert.equal(rRes.status, 200);
+  const evsRes = await parseAnthropicSse(rRes);
+  const txtRes = evsRes
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  assert.equal(appendAttempts, 2);
+  assert.equal(resumeCalls, 2);
+  assert.equal(txtRes, "Part A Part B!");
+  assert.equal(evsRes.some((e) => e.event === "error"), false);
+
+  // 3. In-stream 90s idle timeout & "Resource usage could not be saved" before any output
+  //    -> automatically stops failed invocation, sends timer-based ping heartbeats, and retries seamlessly!
+  let wfIdle = 0;
+  let stopIdle = 0;
+  const mockIdle = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_idle") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: `ai_thread_idle_${wfIdle + 1}`, created: true });
+      }
+      return makeRscResponse({
+        success: true,
+        invocationId: `ai_inv_idle_${wfIdle + 1}`,
+        threadId: `ai_thread_idle_${wfIdle + 1}`,
+        isPrivate: false,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow/stop")) {
+      stopIdle += 1;
+      return Response.json({ ok: true });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      wfIdle += 1;
+      if (wfIdle === 1) {
+        return new Response(
+          makeSseStream([{ type: "error", errorText: "The model stream was idle for 90000 ms." }]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      if (wfIdle === 2) {
+        return new Response(
+          makeSseStream([{ type: "error", errorText: "Resource usage could not be saved" }]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      // Attempt 3: silent thinking delay (45ms) triggers real timer-based ping keepalives before finishing!
+      return new Response(
+        new ReadableStream({
+          async start(controller) {
+            const enc = new TextEncoder();
+            await new Promise((r) => setTimeout(r, 45));
+            controller.enqueue(enc.encode('data: {"type":"text-delta","delta":"Recovered seamlessly!"}\n\n'));
+            controller.enqueue(
+              enc.encode(
+                `data: ${JSON.stringify({
+                  type: "data-invocation-summary",
+                  data: {
+                    credits: 1.0,
+                    finishReason: "stop",
+                    model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+                    promptKey: "community/editor/scene/route",
+                    totalUsage: { inputTokens: 30000, outputTokens: 30 },
+                  },
+                })}\n\n`,
+              ),
+            );
+            controller.enqueue(enc.encode('data: {"type":"finish","finishReason":"stop"}\n\n'));
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${init.method || "GET"} ${u}`);
+  };
+
+  const hooksIdle = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({ new_thread_per_session: true, strict_model_routing: true }) },
+    { _fetch: mockIdle, projectId: "project_idle", pingIntervalMs: 12, transient5xxMs: 1, resumeBackoffMs: 1 },
+  );
+  const loadedIdle = await hooksIdle.auth.loader(async () => ({ type: "api", key: "tok_idle" }));
+  const rIdle = await loadedIdle.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      messages: [{ role: "user", content: "Long reasoning task" }],
+    }),
+  });
+  assert.equal(rIdle.status, 200);
+  const evsIdle = await parseAnthropicSse(rIdle);
+  const txtIdle = evsIdle
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  const pingCount = evsIdle.filter((e) => e.event === "ping").length;
+  assert.equal(wfIdle, 3);
+  assert.equal(stopIdle, 2);
+  assert.equal(txtIdle, "Recovered seamlessly!");
+  assert.ok(pingCount >= 2, `Expected timer-based ping heartbeats, got ${pingCount}`);
+  assert.equal(evsIdle.some((e) => e.event === "error"), false);
+});
