@@ -135,7 +135,8 @@ export function isStage1RouterHijack(outcome, target) {
   const targetId = String(target.modelId || "").toLowerCase();
   if (!targetId || targetId === "gpt-6-luna") return false;
 
-  const actualModel = String(outcome.invocationSummary?.model?.modelId || "").toLowerCase();
+  const actualModelRaw = String(outcome.invocationSummary?.model?.modelId || "").toLowerCase();
+  const actualModel = actualModelRaw.replace(/^[^/:]+[/:]/, "");
   const promptKey = String(outcome.invocationSummary?.promptKey || "").toLowerCase();
   const inTok = outcome.invocationSummary?.totalUsage?.inputTokens ?? 0;
   const effortRequested = outcome.startMeta?.effort?.requested;
@@ -273,18 +274,20 @@ async function consumeWorkflowSse({
     if (textStreamMode === "detecting") {
       const trimmed = pendingText.trimStart();
       if (!trimmed) return;
-      if (trimmed.startsWith("{") || trimmed.startsWith("```") || trimmed.startsWith("<tool_call")) {
+      const lowerTrimmed = trimmed.toLowerCase();
+      if (lowerTrimmed.startsWith("{") || lowerTrimmed.startsWith("```") || lowerTrimmed.startsWith("<tool_call")) {
         textStreamMode = "buffering_structured";
         return;
       }
-      if ("<tool_call>".startsWith(trimmed) || "```".startsWith(trimmed)) {
+      if ("<tool_call>".startsWith(lowerTrimmed) || "```".startsWith(lowerTrimmed)) {
         return;
       }
       textStreamMode = "streaming_text";
     }
 
     if (textStreamMode === "streaming_text") {
-      const tagIdx = pendingText.indexOf("<tool_call");
+      const lowerPending = pendingText.toLowerCase();
+      const tagIdx = lowerPending.indexOf("<tool_call");
       if (tagIdx !== -1) {
         const before = pendingText.slice(0, tagIdx);
         if (before) emitLiveTextChunk(before);
@@ -298,11 +301,11 @@ async function consumeWorkflowSse({
       const tailStart = Math.max(0, pendingText.length - 10);
       const lastLt = pendingText.lastIndexOf("<");
       if (lastLt >= tailStart) {
-        const maybeTag = pendingText.slice(lastLt);
+        const maybeTag = lowerPending.slice(lastLt);
         if ("<tool_call".startsWith(maybeTag)) {
           const safePrefix = pendingText.slice(0, lastLt);
           if (safePrefix) emitLiveTextChunk(safePrefix);
-          pendingText = maybeTag;
+          pendingText = pendingText.slice(lastLt);
           return;
         }
       }
@@ -466,20 +469,25 @@ async function consumeWorkflowSse({
   // Handles BOTH graceful premature stream EOFs AND mid-stream ECONNRESET / socket drops /
   // proxy hiccups by reconnecting to `/api/ai/scene/{workflowRunId}/stream?startIndex={chunkIndex}`
   // with exponential backoff (matching Pascal's own WorkflowChatTransport behavior).
-  let resumeAttempt = 0;
-  let consecutiveNoProgress = 0;
+  // Consecutive failures / no-progress resumes are capped at `maxResumeAttempts` (default 6),
+  // while healthy long runs making chunk progress can reconnect up to `maxTotalResumes` (16).
+  let totalResumes = 0;
+  let consecutiveFailedResumes = 0;
+  const maxTotalResumes = Math.max(maxResumeAttempts, 16);
   while (
     !sawDoneOrFinish &&
     !streamError &&
     workflowRunId &&
     !signal?.aborted &&
-    resumeAttempt < maxResumeAttempts
+    consecutiveFailedResumes < maxResumeAttempts &&
+    totalResumes < maxTotalResumes
   ) {
-    resumeAttempt += 1;
+    totalResumes += 1;
     const prevChunkIndex = chunkIndex;
+    const backoffExp = Math.min(4, Math.max(0, consecutiveFailedResumes));
     const backoffMs =
-      transportError || resumeAttempt > 1
-        ? Math.min(8000, Math.max(0, resumeBackoffMs) * 2 ** Math.min(4, resumeAttempt - 1))
+      transportError || consecutiveFailedResumes > 0
+        ? Math.min(8000, Math.max(0, resumeBackoffMs) * 2 ** backoffExp)
         : 0;
     if (backoffMs > 0) {
       if (onPing) onPing();
@@ -490,8 +498,8 @@ async function consumeWorkflowSse({
       log?.("info", "Resuming Pascal Web durable workflow stream", {
         workflowRunId,
         startIndex: chunkIndex,
-        attempt: resumeAttempt,
-        maxAttempts: maxResumeAttempts,
+        attempt: totalResumes,
+        consecutiveFailures: consecutiveFailedResumes,
         hadTransportError: Boolean(transportError),
       });
       const resumeResp = await upstreamFetch(
@@ -509,19 +517,39 @@ async function consumeWorkflowSse({
           signal,
         },
       );
+      const loc = String(resumeResp.headers?.get?.("location") || "");
+      const isAuthRedirect =
+        resumeResp.status === 401 ||
+        (resumeResp.status >= 300 &&
+          resumeResp.status < 400 &&
+          /sign-in|signin=1|\/login|www\.pascal\.app/i.test(loc));
+      if (isAuthRedirect) {
+        await resumeResp.body?.cancel().catch(() => {});
+        closeLiveBlk();
+        const authErr = makeWebHttpError(
+          401,
+          "Pascal Web session expired while resuming stream. Refresh your browser Cookie.",
+          "session_expired",
+        );
+        authErr.anthropicType = "authentication_error";
+        authErr.liveIdx = liveIdx;
+        authErr.isRetryableStreamError = false;
+        throw authErr;
+      }
       if (resumeResp.ok) {
         transportError = null;
         await drainResponse(resumeResp);
         if (chunkIndex > prevChunkIndex) {
-          consecutiveNoProgress = 0;
+          consecutiveFailedResumes = 0;
         } else {
-          consecutiveNoProgress += 1;
-          if (!sawDoneOrFinish && consecutiveNoProgress >= 3) {
+          consecutiveFailedResumes += 1;
+          if (!sawDoneOrFinish && consecutiveFailedResumes >= 3) {
             break;
           }
         }
       } else {
         await resumeResp.body?.cancel().catch(() => {});
+        consecutiveFailedResumes += 1;
         const retryableStatus =
           resumeResp.status === 429 ||
           resumeResp.status === 500 ||
@@ -537,12 +565,14 @@ async function consumeWorkflowSse({
         }
       }
     } catch (resumeErr) {
-      if (signal?.aborted) throw resumeErr;
+      if (signal?.aborted || resumeErr?.httpStatus === 401) throw resumeErr;
+      consecutiveFailedResumes += 1;
       transportError = resumeErr;
       log?.("warn", "Pascal Web workflow stream resume attempt failed", {
         workflowRunId,
         startIndex: chunkIndex,
-        attempt: resumeAttempt,
+        attempt: totalResumes,
+        consecutiveFailures: consecutiveFailedResumes,
         error: resumeErr?.message || String(resumeErr),
       });
       if (!isRetryableTransientError(resumeErr)) {
@@ -797,6 +827,10 @@ async function handleWebWorkflowTurn({
   let preOpenedConsumed = false;
   let releaseProjectLock = null;
   const cleanup = () => {
+    // Never leave an orphaned upstream invocation running if the turn exited with an error
+    if (taskTracker.invocationId) {
+      taskTracker.cancel();
+    }
     state.inFlightTasks.delete(taskTracker);
     requestSignal?.removeEventListener("abort", onAbort);
     if (preOpened?.upstream?.body && !preOpenedConsumed) {
@@ -851,25 +885,27 @@ async function handleWebWorkflowTurn({
       }
     }
 
-    const turnText = buildWebChatTurnText({
-      body,
-      chatMsgs,
-      startIdx,
-      isNewThread: newThread,
-      hasTools: !rawPassthrough && hasTools,
-      wsContext,
-      toolMetaMap,
-      extraHint,
-      rawPassthrough,
-      injectToolCatalog: !rawPassthrough && injectToolCatalog,
-      fullRecentToolTurns: settings.fullRecentToolTurns,
-      maxToolResultChars: settings.maxToolResultChars,
-      maxChars: settings.maxContextChars,
-    });
-    const usedToolsOnTurn = Boolean(
+    const buildAttemptText = (attemptIsNewThread, attemptStartIdx, attemptInjectTools) =>
+      buildWebChatTurnText({
+        body,
+        chatMsgs,
+        startIdx: attemptStartIdx,
+        isNewThread: attemptIsNewThread,
+        hasTools: !rawPassthrough && hasTools,
+        wsContext,
+        toolMetaMap,
+        extraHint,
+        rawPassthrough,
+        injectToolCatalog: !rawPassthrough && attemptInjectTools,
+        fullRecentToolTurns: settings.fullRecentToolTurns,
+        maxToolResultChars: settings.maxToolResultChars,
+        maxChars: settings.maxContextChars,
+      });
+
+    let usedToolsOnTurn = Boolean(
       !rawPassthrough && hasTools && (injectToolCatalog || (!newThread && threadHasTools)),
     );
-    const nextThreadToolsInjected = newThread
+    let nextThreadToolsInjected = newThread
       ? Boolean(!rawPassthrough && injectToolCatalog)
       : Boolean(threadHasTools || (!rawPassthrough && injectToolCatalog));
 
@@ -881,10 +917,26 @@ async function handleWebWorkflowTurn({
     let upstream = null;
 
     for (let wfAttempt = 0; wfAttempt < maxWorkflowAttempts; wfAttempt++) {
+      // If a transient error on wfAttempt > 0 forced a fresh thread, rebuild turnText from
+      // startIdx=0 with full history & tool catalog instead of sending only a delta slice!
+      const switchedToFreshThread = wfAttempt > 0 && !finalThreadId;
+      const attemptNewThread = newThread || switchedToFreshThread;
+      const attemptStartIdx = switchedToFreshThread ? 0 : startIdx;
+      const attemptInjectTools = switchedToFreshThread
+        ? !rawPassthrough && hasTools && hasCodingIntent
+        : injectToolCatalog;
+      const turnText = buildAttemptText(attemptNewThread, attemptStartIdx, attemptInjectTools);
+      usedToolsOnTurn = Boolean(
+        !rawPassthrough && hasTools && (attemptInjectTools || (!attemptNewThread && threadHasTools)),
+      );
+      nextThreadToolsInjected = attemptNewThread
+        ? Boolean(!rawPassthrough && attemptInjectTools)
+        : Boolean(threadHasTools || (!rawPassthrough && attemptInjectTools));
+
       let appended = null;
       for (let busyAttempt = 0; busyAttempt <= maxBusyRetries; busyAttempt++) {
         try {
-          let resolvedThreadId = wfAttempt === 0 ? threadId : finalThreadId || threadId;
+          let resolvedThreadId = wfAttempt === 0 ? threadId : finalThreadId || null;
           const shouldStartNewThread =
             !resolvedThreadId &&
             !isPrivate &&
@@ -919,7 +971,7 @@ async function handleWebWorkflowTurn({
             threadId: resolvedThreadId,
             sessionId: activeSessionId,
             isPrivate,
-            continueThread: !newThread && wfAttempt === 0 && Boolean(resolvedThreadId),
+            continueThread: !attemptNewThread && wfAttempt === 0 && Boolean(resolvedThreadId),
             signal: controller.signal,
             upstreamFetch,
           });
@@ -1495,7 +1547,7 @@ async function handleWebWorkflowTurn({
         status,
         errType,
         err.message,
-        status === 403 || status === 402 ? { "x-magpie-sign-in": "kept" } : {},
+        status === 403 || status === 402 || status === 409 ? { "x-magpie-sign-in": "kept" } : {},
       );
     } finally {
       cleanup();
@@ -1505,10 +1557,12 @@ async function handleWebWorkflowTurn({
   const stream = new ReadableStream({
     async start(streamCtrl) {
       let closed = false;
+      let lastWriteAt = Date.now();
       const safeEnqueue = (chunk) => {
         if (closed || controller.signal.aborted) return;
         try {
           streamCtrl.enqueue(chunk);
+          lastWriteAt = Date.now();
         } catch {
           closed = true;
         }
@@ -1519,6 +1573,11 @@ async function handleWebWorkflowTurn({
         try {
           streamCtrl.close();
         } catch {}
+      };
+      const safePing = () => {
+        if (Date.now() - lastWriteAt >= Math.max(1, Math.floor(settings.pingIntervalMs * 0.8))) {
+          safeEnqueue(encodeSse("ping", { type: "ping" }));
+        }
       };
 
       try {
@@ -1541,7 +1600,7 @@ async function handleWebWorkflowTurn({
         const done = await runToCompletion({
           allowLiveStream: true,
           emit: safeEnqueue,
-          onPing: () => safeEnqueue(encodeSse("ping", { type: "ping" })),
+          onPing: safePing,
         });
         if (!done || controller.signal.aborted) {
           safeClose();

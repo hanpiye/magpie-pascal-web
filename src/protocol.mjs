@@ -401,8 +401,7 @@ export function extractSystemText(system) {
 }
 
 export function extractStableMessageText(content) {
-  return extractTextFromContent(content)
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
+  return stripClientEnvelopeTags(extractTextFromContent(content))
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -500,8 +499,11 @@ export function buildToolMetaMap(messages) {
         detail = String(inp.path).split(/[\\/]/).pop();
       } else if (inp.pattern) {
         detail = String(inp.pattern).slice(0, 40);
-      } else if (inp.command) {
-        detail = String(inp.command).replace(/\s+/g, " ").trim().slice(0, 50);
+      } else if (inp.command || inp.cmd) {
+        detail = String(inp.command || inp.cmd).replace(/\s+/g, " ").trim().slice(0, 50);
+      } else if (typeof inp.patch === "string" || typeof inp.input === "string") {
+        const patchLine = String(inp.patch || inp.input).match(/\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*([^\r\n]+)/i);
+        if (patchLine?.[1]) detail = patchLine[1].trim().split(/[\\/]/).pop();
       }
       map.set(blk.id, detail ? `${blk.name}(${detail})` : blk.name);
     }
@@ -803,8 +805,8 @@ export function looksLikeWorkspaceCodingIntent(messages) {
     );
   if (hasVerbPlusCodeNoun) return true;
 
-  // Chinese workspace/coding intent (excluding explicit no-tool/no-code prompts already filtered above)
-  return /(?:文件|目录|文件夹|仓库|报错|日志|修复|修改|重构|编译|打包|提交|推送|安装|配置|插件|工作区|终端|命令行|本地|帮我写|帮我改|帮我查|看下日志|看看日志|运行测试|执行测试|写个脚本|改代码|看代码|查代码)/.test(
+  // Chinese workspace/coding intent (explicit no-tool/no-code prompts were already filtered above)
+  return /(?:文件|目录|文件夹|仓库|代码|项目|报错|日志|修复|修改|重构|编译|打包|提交|推送|安装|配置|脚本|函数|接口|单元测试|插件|工作区|终端|命令行|本地|帮我写|帮我改|帮我查|看下日志|看看日志|运行测试|执行测试)/.test(
     raw,
   );
 }
@@ -832,7 +834,7 @@ export function buildWebChatTurnText({
   injectToolCatalog = false,
   fullRecentToolTurns = 2,
   maxToolResultChars = 32000,
-  maxChars = 1800000,
+  maxChars = 280000,
 }) {
   const optsInjectToolCatalog = Boolean(injectToolCatalog);
   const slice = chatMsgs.slice(startIdx);
@@ -864,6 +866,7 @@ export function buildWebChatTurnText({
   const fullToolSet = new Set(toolIndices.slice(-Math.max(1, fullRecentToolTurns)));
 
   const parts = [];
+  const compactOldProse = slice.length > 10;
   for (let offset = 0; offset < slice.length; offset++) {
     const absIdx = startIdx + offset;
     const m = slice[offset];
@@ -877,10 +880,14 @@ export function buildWebChatTurnText({
       toolMetaMap,
     });
     if (!formatted.content) continue;
+    let msgBody = formatted.content;
+    if (compactOldProse && !isTool && offset > 0 && offset < slice.length - 8 && msgBody.length > 8000) {
+      msgBody = compactLargeToolOutput(msgBody, 6000);
+    }
     if (slice.length === 1) {
-      parts.push(formatted.content);
+      parts.push(msgBody);
     } else {
-      parts.push(`${formatted.role === "assistant" ? "Assistant" : "User"}: ${formatted.content}`);
+      parts.push(`${formatted.role === "assistant" ? "Assistant" : "User"}: ${msgBody}`);
     }
   }
 
@@ -1209,12 +1216,61 @@ export function tryParseJsonDecision(text) {
   return null;
 }
 
+function normalizeParsedToolInput(parsed) {
+  if (!parsed || typeof parsed !== "object") return {};
+  const raw = parsed.input ?? parsed.arguments ?? parsed.parameters ?? parsed.args;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw;
+  }
+  if (typeof raw === "string" && raw.trim().startsWith("{")) {
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        return obj;
+      }
+    } catch {}
+  }
+  return {};
+}
+
+function findBalancedJsonObjectAt(str, startIdx) {
+  if (str[startIdx] !== "{") return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let j = startIdx; j < str.length; j++) {
+    const ch = str[j];
+    if (inStr) {
+      if (esc) {
+        esc = false;
+      } else if (ch === "\\") {
+        esc = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { raw: str.slice(startIdx, j + 1), end: j + 1 };
+      }
+    }
+  }
+  return null;
+}
+
 export function parseAgentOutput(text, allowedToolNames) {
+  const src = String(text || "");
   if (!allowedToolNames || allowedToolNames.size === 0) {
-    return { blocks: [{ type: "text", text }], hasToolUse: false, parsedMode: null };
+    return { blocks: [{ type: "text", text: src }], hasToolUse: false, parsedMode: null };
   }
 
-  const hit = tryParseJsonDecision(text);
+  const hit = tryParseJsonDecision(src);
   if (hit?.decision) {
     const { decision, leadingText } = hit;
     if (decision.mode === "tools" && Array.isArray(decision.calls)) {
@@ -1229,7 +1285,7 @@ export function parseAgentOutput(text, allowedToolNames) {
             type: "tool_use",
             id: `toolu_${randomHex(12)}`,
             name: c.name,
-            input: c.input && typeof c.input === "object" ? c.input : {},
+            input: normalizeParsedToolInput(c),
           });
           hasToolUse = true;
         }
@@ -1242,36 +1298,53 @@ export function parseAgentOutput(text, allowedToolNames) {
     }
   }
 
-  const regex = /<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/g;
+  // Balanced-JSON <tool_call> parser: immune to literal `</tool_call>` inside file/patch payloads
+  // and case-insensitive on tag names (`<tool_call>` / `<TOOL_CALL>`).
+  const openTagRegex = /<tool_call(?:\s[^>]*)?>/gi;
   const blocks = [];
   let lastIdx = 0;
   let hasToolUse = false;
-  let match;
-  while ((match = regex.exec(text)) !== null) {
-    const leading = text.slice(lastIdx, match.index).trim();
+  let openMatch;
+  while ((openMatch = openTagRegex.exec(src)) !== null) {
+    const openStart = openMatch.index;
+    let jsonStart = openStart + openMatch[0].length;
+    while (jsonStart < src.length && /\s/.test(src[jsonStart])) jsonStart += 1;
+
+    const balanced = src[jsonStart] === "{" ? findBalancedJsonObjectAt(src, jsonStart) : null;
+    if (!balanced) continue;
+
+    const afterJson = src.slice(balanced.end);
+    const closeMatch = afterJson.match(/^\s*<\/tool_call\s*>/i);
+    if (!closeMatch) continue;
+
+    const fullEnd = balanced.end + closeMatch[0].length;
+    const leading = src.slice(lastIdx, openStart).trim();
     if (leading) blocks.push({ type: "text", text: leading });
+
     try {
-      const parsed = JSON.parse(match[1]);
+      const parsed = JSON.parse(balanced.raw);
       if (parsed && typeof parsed.name === "string" && allowedToolNames.has(parsed.name)) {
         blocks.push({
           type: "tool_use",
           id: `toolu_${randomHex(12)}`,
           name: parsed.name,
-          input: parsed.input && typeof parsed.input === "object" ? parsed.input : {},
+          input: normalizeParsedToolInput(parsed),
         });
         hasToolUse = true;
       } else {
-        blocks.push({ type: "text", text: match[0] });
+        blocks.push({ type: "text", text: src.slice(openStart, fullEnd) });
       }
     } catch {
-      blocks.push({ type: "text", text: match[0] });
+      blocks.push({ type: "text", text: src.slice(openStart, fullEnd) });
     }
-    lastIdx = match.index + match[0].length;
+
+    lastIdx = fullEnd;
+    openTagRegex.lastIndex = fullEnd;
   }
 
-  const trailing = text.slice(lastIdx).trim();
+  const trailing = src.slice(lastIdx).trim();
   if (trailing) blocks.push({ type: "text", text: trailing });
-  if (blocks.length === 0) blocks.push({ type: "text", text });
+  if (blocks.length === 0) blocks.push({ type: "text", text: src });
   return { blocks, hasToolUse, parsedMode: hasToolUse ? "xml_tools" : null };
 }
 

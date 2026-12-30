@@ -422,18 +422,47 @@ export async function getWebCredits(
 }
 
 export async function listWebProjects(origin, cookieHeader, signal, upstreamFetch = globalThis.fetch) {
-  const resp = await upstreamFetch(`${origin}/api/projects`, {
-    method: "GET",
-    headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
-    redirect: "manual",
-    signal,
-  });
-  if (resp.status === 401 || isSignInRedirect(resp)) {
-    throw makeWebHttpError(401, "Pascal Web session expired (HTTP 401 on /api/projects).", "session_expired");
+  const allProjects = [];
+  const seenIds = new Set();
+  const seenCursors = new Set();
+  let cursor = "";
+  let firstPageOk = false;
+
+  for (let page = 0; page < 10; page++) {
+    const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+    const resp = await upstreamFetch(`${origin}/api/projects${qs}`, {
+      method: "GET",
+      headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
+      redirect: "manual",
+      signal,
+    });
+    if (resp.status === 401 || isSignInRedirect(resp)) {
+      throw makeWebHttpError(401, "Pascal Web session expired (HTTP 401 on /api/projects).", "session_expired");
+    }
+    if (!resp.ok) {
+      break;
+    }
+    const data = await resp.json().catch(() => null);
+    if (!Array.isArray(data?.projects)) {
+      break;
+    }
+    firstPageOk = true;
+    for (const p of data.projects) {
+      const pid = p?.projectId || p?.id || "";
+      if (pid && seenIds.has(pid)) continue;
+      if (pid) seenIds.add(pid);
+      allProjects.push(p);
+    }
+    const next = typeof data.nextCursor === "string" ? data.nextCursor.trim() : "";
+    if (!next || seenCursors.has(next) || data.projects.length === 0) {
+      break;
+    }
+    seenCursors.add(next);
+    cursor = next;
   }
-  if (resp.ok) {
-    const data = await resp.json().catch(() => ({}));
-    if (Array.isArray(data?.projects)) return data.projects;
+
+  if (firstPageOk) {
+    return allProjects;
   }
 
   // Fallback to /api/scenes
@@ -1220,28 +1249,48 @@ export class PascalWebRuntimeState {
     signal,
     upstreamFetch = globalThis.fetch,
   }) {
-    let hist = null;
-    try {
-      hist = await this.loadProjectAiThreadHistory({
-        origin,
-        cookieHeader,
-        projectId,
-        threadId,
-        signal,
-        upstreamFetch,
-      });
-    } catch (err) {
-      this.log("warn", "loadProjectAiThreadHistory failed while inspecting AI_BUSY lock", {
-        projectId,
-        error: err?.message || String(err),
-      });
+    const loadHist = async (tid) => {
+      try {
+        return await this.loadProjectAiThreadHistory({
+          origin,
+          cookieHeader,
+          projectId,
+          threadId: tid,
+          signal,
+          upstreamFetch,
+        });
+      } catch (err) {
+        this.log("warn", "loadProjectAiThreadHistory failed while inspecting AI_BUSY lock", {
+          projectId,
+          threadId: tid || null,
+          error: err?.message || String(err),
+        });
+        return null;
+      }
+    };
+
+    let hist = await loadHist(threadId);
+    // If inspecting a specific threadId found no activeInvocation, also inspect the project's
+    // latest thread (`threadId: null`) because AI_BUSY can be held by a different thread!
+    if (!hist?.activeInvocation && threadId) {
+      const latestHist = await loadHist(null);
+      if (latestHist?.activeInvocation || !hist) {
+        hist = latestHist;
+      }
+    }
+
+    if (!hist) {
       return { cleared: false, reason: "history_unavailable" };
     }
 
     const active = hist?.activeInvocation || null;
-    const resolvedThreadId = active?.threadId || hist?.threadId || threadId || "";
-    const invocationId = active?.id || active?.invocationId || "";
-    const segmentId = active?.workflowSegmentId || active?.segmentId || "";
+    if (!active) {
+      return { cleared: false, reason: "no_active_invocation", activeInvocation: null };
+    }
+
+    const resolvedThreadId = active.threadId || hist?.threadId || threadId || "";
+    const invocationId = active.id || active.invocationId || "";
+    const segmentId = active.workflowSegmentId || active.segmentId || "";
 
     if (!resolvedThreadId) {
       return { cleared: false, reason: "no_active_thread", activeInvocation: active };

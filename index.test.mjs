@@ -2269,3 +2269,211 @@ test("v0.3.3: survives mid-stream ECONNRESET via multi-attempt durable resume, a
   assert.ok(pingCount >= 2, `Expected timer-based ping heartbeats, got ${pingCount}`);
   assert.equal(evsIdle.some((e) => e.event === "error"), false);
 });
+
+test("v0.4.0: balanced <tool_call> parser with literal </tool_call> & arguments alias, delta-to-fresh 500 rebuild, paginated project cleanup, cross-thread AI_BUSY recovery, and volatile envelope thread caching", async () => {
+  const allowed = new Set(["exec_command", "apply_patch", "Write"]);
+
+  // 1. Balanced <tool_call> handles literal "</tool_call>" inside JSON payload, uppercase tags, and OpenAI stringified `arguments`
+  const trickyOutput = [
+    "Updating parser now.",
+    '<TOOL_CALL>{"name":"Write","input":{"file_path":"p.mjs","content":"const tag = \\"<tool_call>{}</tool_call>\\";"}}</TOOL_CALL>',
+    '<tool_call>{"name":"exec_command","arguments":"{\\"cmd\\":\\"npm test\\"}"}</tool_call>',
+  ].join("\n");
+  const parsedTricky = _internal.parseAgentOutput(trickyOutput, allowed);
+  assert.equal(parsedTricky.hasToolUse, true);
+  assert.equal(parsedTricky.blocks.length, 3);
+  assert.equal(parsedTricky.blocks[1].type, "tool_use");
+  assert.equal(parsedTricky.blocks[1].name, "Write");
+  assert.equal(parsedTricky.blocks[1].input.content, 'const tag = "<tool_call>{}</tool_call>";');
+  assert.equal(parsedTricky.blocks[2].type, "tool_use");
+  assert.equal(parsedTricky.blocks[2].name, "exec_command");
+  assert.deepEqual(parsedTricky.blocks[2].input, { cmd: "npm test" });
+
+  // Chinese coding asks without file extension still trigger coding intent, while explicit no-tool prompt stays false
+  assert.equal(_internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: "帮我优化这个项目的代码" }]), true);
+  assert.equal(
+    _internal.looksLikeWorkspaceCodingIntent([{ role: "user", content: "不要调用任何工具，也不要编写或运行代码，给我300个随机整数" }]),
+    false,
+  );
+
+  // 2. Paginated listWebProjects + cleanup-projects reaches page 2+
+  const deletedPaged = [];
+  const mockPaged = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/api/projects")) {
+      return Response.json({
+        nextCursor: "cursor_p2",
+        projects: [
+          { id: "p_auto_1", name: "2026-12-30-130000-aaa111", updatedAt: "2026-12-30T13:00:00Z" },
+          { id: "p_auto_2", name: "2026-12-30-120000-bbb222", updatedAt: "2026-12-30T12:00:00Z" },
+          { id: "p_auto_3", name: "2026-12-30-110000-ccc333", updatedAt: "2026-12-30T11:00:00Z" },
+        ],
+      });
+    }
+    if (u.includes("/api/projects?cursor=cursor_p2")) {
+      return Response.json({
+        nextCursor: null,
+        projects: [
+          { id: "p_auto_old_page2", name: "2026-12-29-100000-ddd444", updatedAt: "2026-12-29T10:00:00Z" },
+          { id: "p_manual_page2", name: "My Custom Villa", updatedAt: "2026-12-28T10:00:00Z" },
+        ],
+      });
+    }
+    if (u.endsWith("/projects") && init.method === "POST") {
+      const [pid] = JSON.parse(init.body);
+      deletedPaged.push(pid);
+      return makeRscResponse({ success: true });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+  const hooksPaged = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({}, true) },
+    { _fetch: mockPaged },
+  );
+  const cleanRes = await hooksPaged.auth.action(async () => ({ type: "api", key: "tok_p" }), null, {
+    id: "cleanup-projects",
+  });
+  assert.match(cleanRes.message, /Deleted 1 old auto-created/);
+  assert.deepEqual(deletedPaged, ["p_auto_old_page2"]);
+
+  // 3. Volatile <environment_context> change on Turn 2 STILL hits deltaMode, AND if Turn 2 hits 500 on
+  //    /api/ai/scene/workflow and switches to a fresh thread, wfAttempt=1 rebuilds full history + tool catalog!
+  //    Also verify cross-thread AI_BUSY inspection falls back to threadId: null!
+  const appendedDelta = [];
+  let wfDelta = 0;
+  let histCalls = [];
+  let stoppedInv = null;
+  let busyOnce = true;
+
+  const mockDelta = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/editor/project_delta") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      const args = JSON.parse(init.body);
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: `ai_thread_d_${wfDelta + 1}`, created: true });
+      }
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.loadProjectAiThreadHistory) {
+        histCalls.push(args[1]?.threadId ?? null);
+        // Specific threadId has NO activeInvocation, but project latest (threadId: null) DOES!
+        if (args[1]?.threadId) {
+          return makeRscResponse({ success: true, threadId: args[1].threadId, activeInvocation: null });
+        }
+        return makeRscResponse({
+          success: true,
+          threadId: "ai_thread_other_stuck",
+          activeInvocation: { id: "ai_inv_other_stuck", workflowSegmentId: "ai_seg_other" },
+        });
+      }
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.appendAiChatUserMessage) {
+        if (wfDelta === 1 && busyOnce) {
+          busyOnce = false;
+          return makeRscResponse({ success: false, code: "AI_BUSY", error: "Busy on another thread" });
+        }
+        appendedDelta.push({ opts: args[2], text: args[1].parts[0].text });
+        return makeRscResponse({
+          success: true,
+          invocationId: `ai_inv_d_${appendedDelta.length}`,
+          threadId: args[2]?.threadId || `ai_thread_d_${appendedDelta.length}`,
+          isPrivate: false,
+        });
+      }
+    }
+    if (u.endsWith("/api/ai/scene/workflow/stop")) {
+      stoppedInv = JSON.parse(init.body);
+      return Response.json({ ok: true });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      wfDelta += 1;
+      // Turn 2 first attempt fails with 500 -> forces fresh thread on wfAttempt=1!
+      if (wfDelta === 2) {
+        return new Response("Internal Server Error", { status: 500 });
+      }
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: `OK turn ${wfDelta}` },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 0.2,
+              finishReason: "stop",
+              model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 25000, outputTokens: 20 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  const hooksDelta = await PascalWebAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        new_thread_per_session: true,
+        tool_bridge: true,
+        strict_model_routing: true,
+        auto_recover_busy: true,
+      }),
+    },
+    { _fetch: mockDelta, projectId: "project_delta", busyRetryMs: 1, transient5xxMs: 1 },
+  );
+  const loadedDelta = await hooksDelta.auth.loader(async () => ({ type: "api", key: "tok_d" }));
+  const toolsList = [{ name: "exec_command", description: "Run shell", input_schema: { type: "object" } }];
+
+  // Turn 1 with <environment_context> v1
+  const t1 = await loadedDelta.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "sess-delta" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: false,
+      tools: toolsList,
+      messages: [
+        {
+          role: "user",
+          content: "<environment_context><path>run1</path></environment_context>\nInspect package.json",
+        },
+      ],
+    }),
+  });
+  assert.equal(t1.status, 200);
+
+  // Turn 2 with DIFFERENT volatile <environment_context> v2 in message 0:
+  // 1) Still matches cached thread (continueThread=true on first append)!
+  // 2) Hits cross-thread AI_BUSY -> falls back to threadId:null -> stops ai_inv_other_stuck!
+  // 3) Hits 500 on /api/ai/scene/workflow -> wfAttempt=1 switches to fresh thread AND rebuilds full history + tool catalog!
+  const t2 = await loadedDelta.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "sess-delta" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: false,
+      tools: toolsList,
+      messages: [
+        {
+          role: "user",
+          content: "<environment_context><path>run2-changed</path></environment_context>\nInspect package.json",
+        },
+        { role: "assistant", content: "OK turn 1" },
+        { role: "user", content: "Now run cargo check" },
+      ],
+    }),
+  });
+  assert.equal(t2.status, 200);
+  assert.equal((await t2.json()).content[0].text, "OK turn 3");
+  // Verify Turn 2 matched thread cache despite <environment_context> changing
+  assert.equal(appendedDelta[1].opts.continueThread, true);
+  // Verify cross-thread AI_BUSY fallback checked specific threadId first, then null
+  assert.deepEqual(histCalls, ["ai_thread_d_1", null]);
+  assert.equal(stoppedInv.invocationId, "ai_inv_d_2");
+  // CRITICAL: After 500 switched to a fresh thread (appendedDelta[2]), full Turn 1 history & tool catalog MUST be rebuilt!
+  assert.equal(appendedDelta[2].opts.continueThread, false);
+  assert.ok(appendedDelta[2].text.includes("Inspect package.json"));
+  assert.ok(appendedDelta[2].text.includes("Now run cargo check"));
+  assert.ok(appendedDelta[2].text.includes("Local CLI tool bridge"));
+});

@@ -150,7 +150,7 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
     ),
     autoRecoverBusy: parseBoolOption(opts.autoRecoverBusy, env.PASCAL_WEB_AUTO_RECOVER_BUSY, true),
     showAllModels: parseBoolOption(opts.showAllModels, env.PASCAL_WEB_SHOW_ALL_MODELS, false),
-    maxContextChars: parseNumberOption(opts.maxContextChars, env.PASCAL_WEB_MAX_CONTEXT_CHARS, 1800000, 32000),
+    maxContextChars: parseNumberOption(opts.maxContextChars, env.PASCAL_WEB_MAX_CONTEXT_CHARS, 280000, 32000),
     fullRecentToolTurns: parseNumberOption(opts.fullRecentToolTurns, env.PASCAL_WEB_FULL_RECENT_TOOL_TURNS, 2, 1),
     maxToolResultChars: parseNumberOption(opts.maxToolResultChars, env.PASCAL_WEB_MAX_TOOL_RESULT_CHARS, 32000, 4000),
     pingIntervalMs: parseNumberOption(opts.pingIntervalMs, undefined, 5000, 1),
