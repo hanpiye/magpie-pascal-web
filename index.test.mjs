@@ -2477,3 +2477,252 @@ test("v0.4.0: balanced <tool_call> parser with literal </tool_call> & arguments 
   assert.ok(appendedDelta[2].text.includes("Now run cargo check"));
   assert.ok(appendedDelta[2].text.includes("Local CLI tool bridge"));
 });
+
+test("v0.5.0: tool_result image extraction & retry attachment reuse, deleted-project self-healing, buffered text before reasoning flush, truncated Flight detection, and multi-project stop-active", async () => {
+  // 1. Cookie stray semicolon trimming & truncated Flight frame error detection
+  assert.equal(_internal.normalizeCookieHeader(";; bare_tok ;;"), "__Secure-better-auth.session_token=bare_tok; better-auth.session_token=bare_tok");
+  assert.throws(
+    () => _internal.parseRscActionResponse(Buffer.from('0:{"a":"$@1"}\n1:Tff,short_truncated_body', "utf8")),
+    /Truncated React Flight frame/,
+  );
+
+  // 2. tool_result image extraction (Codex view_image / Claude Code Read png) + skip empty base64
+  const pngB64 = Buffer.from([137, 80, 78, 71, 13, 10]).toString("base64");
+  const atts = _internal.extractUploadableAttachments([
+    {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "toolu_img",
+          content: [
+            { type: "text", text: "Loaded screenshot" },
+            { type: "image", source: { type: "base64", media_type: "image/png", data: "" } },
+            { type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } },
+          ],
+        },
+      ],
+    },
+  ]);
+  assert.equal(atts.length, 1);
+  assert.equal(atts[0].mediaType, "image/png");
+  assert.equal(atts[0].buffer.length, 6);
+
+  // 3. Stage-1 retry REUSES already-uploaded attachment (uploadCount stays 1, retry parts still carry the image!)
+  //    AND pre-reasoning text-delta under deferLiveUntilConfirmed is flushed cleanly without loss!
+  let uploadPrepCount = 0;
+  const retryAppendedParts = [];
+  let wfImg = 0;
+
+  const mockImg = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/files/uploads") && init.method === "POST") {
+      uploadPrepCount += 1;
+      return Response.json({ id: "f_img1", signedUrl: "https://r2.test/f_img1", storageKey: "k/f_img1.png" });
+    }
+    if (u === "https://r2.test/f_img1" && init.method === "PUT") {
+      return new Response("", { status: 200 });
+    }
+    if (u.includes("/files/uploads") && init.method === "PUT") {
+      return Response.json({ file: { url: "https://cdn.test/f_img1.png" } });
+    }
+    if (u.endsWith("/editor/project_img") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.startNewProjectAiThread) {
+        return makeRscResponse({ success: true, threadId: `ai_thread_img_${wfImg + 1}`, created: true });
+      }
+      const args = JSON.parse(init.body);
+      retryAppendedParts.push(args[1].parts);
+      return makeRscResponse({
+        success: true,
+        invocationId: `ai_inv_img_${wfImg + 1}`,
+        threadId: args[2]?.threadId || `ai_thread_img_${wfImg + 1}`,
+        isPrivate: false,
+      });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      wfImg += 1;
+      if (wfImg === 1) {
+        return new Response(
+          makeSseStream([
+            { type: "text-delta", delta: "Stage-1 short reply" },
+            {
+              type: "data-invocation-summary",
+              data: {
+                credits: 0.002,
+                finishReason: "stop",
+                model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+                promptKey: "community/editor/conversation/route",
+                totalUsage: { inputTokens: 300, outputTokens: 10 },
+              },
+            },
+            { type: "finish", finishReason: "stop" },
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      // Step 1 emits text-delta BEFORE Step 2 emits reasoning-delta -> buffered text must NOT be lost!
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: "Step1 preface. " },
+          { type: "reasoning-delta", delta: "Deep check" },
+          { type: "reasoning-end" },
+          { type: "text-delta", delta: "```rust\nfn main() {}\n```" },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 1.0,
+              finishReason: "stop",
+              model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 25000, outputTokens: 40 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  const hooksImg = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({ new_thread_per_session: true, strict_model_routing: true, include_thinking: true, tool_bridge: true }) },
+    { _fetch: mockImg, projectId: "project_img", stage1RetryMs: 1 },
+  );
+  const loadedImg = await hooksImg.auth.loader(async () => ({ type: "api", key: "tok_img" }));
+  const rImg = await loadedImg.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      tools: [{ name: "view_image", description: "View image", input_schema: { type: "object" } }],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_v1",
+              content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } }],
+            },
+            { type: "text", text: "What error is in this screenshot?" },
+          ],
+        },
+      ],
+    }),
+  });
+  assert.equal(rImg.status, 200);
+  const evsImg = await parseAnthropicSse(rImg);
+  const txtImg = evsImg
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  assert.equal(uploadPrepCount, 1);
+  assert.equal(retryAppendedParts.length, 2);
+  // Both Attempt 0 AND Stage-1 Retry 1 attached the uploaded screenshot!
+  assert.equal(retryAppendedParts[0].some((p) => p.type === "file" && p.url === "https://cdn.test/f_img1.png"), true);
+  assert.equal(retryAppendedParts[1].some((p) => p.type === "file" && p.url === "https://cdn.test/f_img1.png"), true);
+  // Step 1 preface emitted before reasoning-delta was preserved AND ```rust streamed cleanly!
+  assert.equal(txtImg, "Step1 preface. ```rust\nfn main() {}\n```");
+
+  // 4. Deleted cached project self-healing + multi-project stop-active
+  let createdCount = 0;
+  let project1Deleted = false;
+  const stoppedProjects = [];
+
+  const mockDel = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/projects") && init.method === "POST") {
+      createdCount += 1;
+      return makeRscResponse({ success: true, data: { id: `project_heal_${createdCount}` } });
+    }
+    if (u.includes("/api/projects")) {
+      return Response.json({ projects: [{ id: "project_heal_2", name: "2026-12-30-132500-abc123" }] });
+    }
+    if (u.endsWith("/editor/project_heal_1") && init.method === "POST") {
+      if (project1Deleted) {
+        return new Response("Project not found", { status: 404 });
+      }
+      return makeRscResponse({ success: true, invocationId: "inv_h1", threadId: "thr_h1" });
+    }
+    if (u.endsWith("/editor/project_heal_2") && init.method === "POST") {
+      const action = init.headers?.["Next-Action"];
+      if (action === _internal.DEFAULT_SERVER_ACTIONS.loadProjectAiThreadHistory) {
+        return makeRscResponse({
+          success: true,
+          threadId: "thr_h2",
+          activeInvocation: { id: "inv_h2_stuck", workflowSegmentId: "seg_h2" },
+        });
+      }
+      return makeRscResponse({ success: true, invocationId: "inv_h2", threadId: "thr_h2" });
+    }
+    if (u.endsWith("/api/ai/scene/workflow/stop")) {
+      const body = JSON.parse(init.body);
+      stoppedProjects.push(body.projectId);
+      return Response.json({ ok: true });
+    }
+    if (u.endsWith("/api/ai/scene/workflow")) {
+      const body = JSON.parse(init.body);
+      return new Response(
+        makeSseStream([
+          { type: "text-delta", delta: `Served by ${body.projectId}` },
+          {
+            type: "data-invocation-summary",
+            data: {
+              credits: 0.1,
+              finishReason: "stop",
+              model: { provider: "bedrock", modelId: "claude-opus-5-6" },
+              promptKey: "community/editor/scene/route",
+              totalUsage: { inputTokens: 25000, outputTokens: 10 },
+            },
+          },
+          { type: "finish", finishReason: "stop" },
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  const hooksDel = await PascalWebAuthPlugin(
+    { magpie: makeMockMagpie({ project_per_conversation: true, new_thread_per_session: true }, true) },
+    { _fetch: mockDel },
+  );
+  const authDel = { type: "api", key: "tok_del" };
+  const loadedDel = await hooksDel.auth.loader(async () => authDel);
+
+  const d1 = await loadedDel.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "sess-heal" },
+    body: JSON.stringify({ model: "claude-opus-5-6", stream: false, messages: [{ role: "user", content: "First" }] }),
+  });
+  assert.equal((await d1.json()).content[0].text, "Served by project_heal_1");
+
+  // Simulate user deleting project_heal_1 externally -> Turn 2 self-heals by creating project_heal_2!
+  project1Deleted = true;
+  const d2 = await loadedDel.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "sess-heal" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: false,
+      messages: [
+        { role: "user", content: "First" },
+        { role: "assistant", content: "Served by project_heal_1" },
+        { role: "user", content: "Second after delete" },
+      ],
+    }),
+  });
+  assert.equal(d2.status, 200);
+  assert.equal((await d2.json()).content[0].text, "Served by project_heal_2");
+  assert.equal(createdCount, 2);
+
+  // stop-active unlocks recent session project (project_heal_2)
+  const stopRes = await hooksDel.auth.action(async () => authDel, null, { id: "stop-active" });
+  assert.match(stopRes.message, /Cleared active invocation on project project_heal_2/);
+  assert.deepEqual(stoppedProjects, ["project_heal_2"]);
+});

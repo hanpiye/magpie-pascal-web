@@ -27,8 +27,9 @@
 - **Server Action 哈希自动发现与自愈**：内置当前 Next.js Server Action 哈希；当 `editor.pascal.app` 发版导致哈希变化时，插件会自动从实时页面脚本抓取最新哈希与 `x-deployment-id` 并无缝重试。
 - **每对话自动独立项目 & 一键清理**：默认每个新对话自动在 `editor.pascal.app` 上创建一个以 `年份-日期-时间-随机代码`（如 `2026-12-29-173245-a9f3k2`）命名的私有 Pascal 项目并持久化映射，支持最高 8 路并发互不触发 `AI_BUSY`；Magpie 卡片提供一键清理旧自动项目（保留最近 3 个，绝不删手动项目）。
 - **防 Stage-1 路由降级**：自动识别 Pascal Stage-1 轻量路由器将短消息降级到 `gpt-6-luna` 的情况并自动升级重试，确保实际由你选中的模型（如 `Claude Opus 5.6`、`GPT-6.3 Astra`）执行。
-- **本地工具调用桥接（Claude Code / OpenCode / Cline）**：自动注入精简工具目录，将 JSON 决策（及 `<tool_call>` 回退）还原为标准 Anthropic `tool_use` 块；遇 3D 场景助手拒答时自动重试。
-- **原生图片 / PDF 多模态上传**：自动将 Anthropic 请求中的 Base64 图片与 PDF 通过 `/api/projects/{id}/files/uploads` 上传并作为网页聊天附件发送。
+- **高可靠不断连通道**：内置支持 `ECONNRESET` / Socket 中断的 6 次指数退避断点续传（`x-workflow-run-id`）、独立定时器 SSE 心跳保活、流内瞬时故障（90 秒空闲超时 / 保存失败）无感重试、自动清理残留 `AI_BUSY` 锁与已删除项目缓存自愈。
+- **本地工具调用桥接（Codex / Claude Code / OpenCode）**：置顶 Codex/Claude Code 核心工具（`exec_command`、`apply_patch`、`Read`、`Edit`、`Bash` 等），采用括号配平 `<tool_call>` 解析器（兼容 `arguments`/`parameters` 及含 `</tool_call>` 的代码内容），并压缩超大工具输出防上下文膨胀。
+- **原生图片 / PDF 多模态上传**：自动将用户消息与 `tool_result`（如 Codex `view_image`、Claude Code 读取图片）中的 Base64 图片与 PDF 通过 `/api/projects/{id}/files/uploads` 上传并在重试时自动复用。
 - **断连自动停止**：客户端取消请求时立即调用 `POST /api/ai/scene/workflow/stop`，避免后台继续消耗积分。
 - **内部辅助请求本地处理**：本地直接响应 Claude Code Auto Mode 分类器、提示建议、标题生成及 Codex 输入框预测请求，节省积分。
 
@@ -115,8 +116,9 @@ magpie provider test pascal-web
 | `projectId` | `PASCAL_WEB_PROJECT_ID` | 自动探测 | 默认用于挂载 AI 线程的项目 ID |
 | `organizationId` | `PASCAL_WEB_ORG_ID` | 空 | 组织 ID（可选） |
 | `projectNamePrefix` | `PASCAL_WEB_PROJECT_PREFIX` | 空（`YYYY-MM-DD-HHmmss-随机码`） | 自动创建新项目时的可选前缀 |
-| `maxContextChars` | `PASCAL_WEB_MAX_CONTEXT_CHARS` | `1800000` | 单轮最大文本字符数 |
-| `fullRecentToolTurns` | `PASCAL_WEB_FULL_RECENT_TOOL_TURNS` | `4` | 新线程回放时完整保留的最近工具返回轮数 |
+| `maxContextChars` | `PASCAL_WEB_MAX_CONTEXT_CHARS` | `280000` | 单轮最大文本字符数（防止超大上下文触发 90 秒超时） |
+| `fullRecentToolTurns` | `PASCAL_WEB_FULL_RECENT_TOOL_TURNS` | `2` | 新线程回放时完整保留的最近工具返回轮数 |
+| `maxToolResultChars` | `PASCAL_WEB_MAX_TOOL_RESULT_CHARS` | `32000` | 单条工具输出字符上限（超出时自动保留首 60% + 尾 35%） |
 
 ---
 

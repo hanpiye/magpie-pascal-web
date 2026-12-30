@@ -202,7 +202,7 @@ export class PascalWebLedger {
         fs.renameSync(tmpPath, this.storagePath);
         tmpPath = "";
       } catch (renameErr) {
-        if (renameErr?.code === "EPERM" || renameErr?.code === "EACCES") {
+        if (renameErr?.code === "EPERM" || renameErr?.code === "EACCES" || renameErr?.code === "EBUSY") {
           fs.copyFileSync(tmpPath, this.storagePath);
         } else {
           throw renameErr;

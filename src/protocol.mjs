@@ -203,6 +203,7 @@ export function normalizeCookieHeader(raw) {
   if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
     s = s.slice(1, -1).trim();
   }
+  s = s.replace(/^;+|;+$/g, "").trim();
   if (!s) return "";
   if (!s.includes("=")) {
     return `__Secure-better-auth.session_token=${s}; better-auth.session_token=${s}`;
@@ -346,26 +347,35 @@ export function extractTextFromContent(content) {
 
 /**
  * Extracts uploadable base64 image/* and application/pdf blocks from Anthropic messages
- * in the slice being sent on this turn.
+ * in the slice being sent on this turn — including images returned inside `tool_result`
+ * blocks (e.g. Codex `view_image` or Claude Code `Read` on image files).
  */
-export function extractUploadableAttachments(messages) {
+export function extractUploadableAttachments(messages, maxAttachments = 6) {
   const out = [];
   if (!Array.isArray(messages)) return out;
   let counter = 0;
-  for (const m of messages) {
-    if (m?.role !== "user" || !Array.isArray(m.content)) continue;
-    for (const blk of m.content) {
+
+  const inspectBlocks = (blocks) => {
+    if (!Array.isArray(blocks) || out.length >= maxAttachments) return;
+    for (const blk of blocks) {
+      if (out.length >= maxAttachments) break;
       if (!blk || typeof blk !== "object") continue;
+      if (blk.type === "tool_result" && Array.isArray(blk.content)) {
+        inspectBlocks(blk.content);
+        continue;
+      }
       if (blk.type === "image" && blk.source?.type === "base64" && typeof blk.source?.data === "string") {
         const mediaType = String(blk.source.media_type || "image/png").trim().toLowerCase();
         if (!mediaType.startsWith("image/")) continue;
+        const buffer = Buffer.from(blk.source.data, "base64");
+        if (buffer.length === 0) continue;
         const ext = mediaType.split("/")[1]?.replace(/[^a-z0-9]/g, "") || "png";
         counter += 1;
         out.push({
           kind: "image",
           mediaType,
           filename: `attachment-${counter}.${ext}`,
-          buffer: Buffer.from(blk.source.data, "base64"),
+          buffer,
         });
       } else if (
         blk.type === "document" &&
@@ -374,15 +384,26 @@ export function extractUploadableAttachments(messages) {
       ) {
         const mediaType = String(blk.source.media_type || "application/pdf").trim().toLowerCase();
         if (mediaType !== "application/pdf") continue;
+        const buffer = Buffer.from(blk.source.data, "base64");
+        if (buffer.length === 0) continue;
         counter += 1;
         out.push({
           kind: "document",
           mediaType,
-          filename: typeof blk.title === "string" && blk.title.trim() ? `${blk.title.trim()}.pdf` : `document-${counter}.pdf`,
-          buffer: Buffer.from(blk.source.data, "base64"),
+          filename:
+            typeof blk.title === "string" && blk.title.trim()
+              ? `${blk.title.trim().replace(/[\\/:\x00-\x1f]+/g, "_")}.pdf`
+              : `document-${counter}.pdf`,
+          buffer,
         });
       }
     }
+  };
+
+  for (const m of messages) {
+    if (m?.role !== "user" || !Array.isArray(m.content)) continue;
+    inspectBlocks(m.content);
+    if (out.length >= maxAttachments) break;
   }
   return out;
 }

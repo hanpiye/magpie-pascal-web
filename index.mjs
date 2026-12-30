@@ -656,28 +656,44 @@ export async function PascalWebAuthPlugin(input = {}, pluginOptions = {}) {
         const settings = getSettings(auth);
 
         if (id === "stop-active") {
-          const pid = await state.resolveProjectId({
-            origin: settings.origin,
-            cookieHeader,
-            accountDefaults: { projectId: settings.projectId },
-            signal: AbortSignal.timeout(15000),
-            upstreamFetch,
-          });
-          const res = await state.clearBusyProjectInvocation({
-            origin: settings.origin,
-            cookieHeader,
-            projectId: pid,
-            signal: AbortSignal.timeout(15000),
-            upstreamFetch,
-          });
+          state.cancelAllInFlight();
+          const cookieHash = sha256(cookieHeader);
+          const candidateIds = state.getRecentProjectIds(settings.origin, cookieHash, 5);
+          const defaultPid = await state
+            .resolveProjectId({
+              origin: settings.origin,
+              cookieHeader,
+              accountDefaults: { projectId: settings.projectId },
+              signal: AbortSignal.timeout(15000),
+              upstreamFetch,
+            })
+            .catch(() => "");
+          if (defaultPid && !candidateIds.includes(defaultPid)) {
+            candidateIds.push(defaultPid);
+          }
+
+          const clearedIds = [];
+          for (const pid of candidateIds) {
+            const res = await state.clearBusyProjectInvocation({
+              origin: settings.origin,
+              cookieHeader,
+              projectId: pid,
+              signal: AbortSignal.timeout(15000),
+              upstreamFetch,
+            });
+            if (res.cleared) clearedIds.push(pid);
+          }
+          const primaryPid = candidateIds[0] || defaultPid || "project";
           return {
-            message: res.cleared
-              ? `Cleared active invocation on project ${pid}`
-              : `No stuck invocation found on project ${pid}`,
+            message:
+              clearedIds.length > 0
+                ? `Cleared active invocation on ${clearedIds.length === 1 ? `project ${clearedIds[0]}` : `${clearedIds.length} projects (${clearedIds.join(", ")})`}`
+                : `No stuck invocation found on project ${primaryPid}`,
             messages: {
-              zh: res.cleared
-                ? `已停止项目 ${pid} 上卡住的对话并解除占用`
-                : `项目 ${pid} 当前没有检测到进行中的对话`,
+              zh:
+                clearedIds.length > 0
+                  ? `已停止 ${clearedIds.length} 个项目上卡住的对话并解除占用（${clearedIds.join(", ")}）`
+                  : `最近 ${candidateIds.length || 1} 个项目当前均未检测到进行中的对话`,
             },
           };
         }

@@ -259,7 +259,14 @@ export function parseRscActionResponse(rawInput) {
           const byteLen = Number.parseInt(hexLen, 16);
           if (Number.isSafeInteger(byteLen) && byteLen >= 0) {
             const dataStart = commaIdx + 1;
-            const dataEnd = Math.min(buf.length, dataStart + byteLen);
+            if (dataStart + byteLen > buf.length) {
+              throw makeWebHttpError(
+                502,
+                `Truncated React Flight frame (expected ${byteLen} bytes, got ${buf.length - dataStart})`,
+                "truncated_flight",
+              );
+            }
+            const dataEnd = dataStart + byteLen;
             const slice = buf.subarray(dataStart, dataEnd);
             rows.set(rowId, tagChar === "T" ? { __flightText: slice.toString("utf8") } : slice);
             pos = dataEnd;
@@ -356,15 +363,45 @@ export function extractChunkUrlsAndDeployment(html) {
   return { deploymentId, chunks };
 }
 
+async function fetchWithTransientRetry(url, init, upstreamFetch, signal, maxRetries = 1) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const resp = await upstreamFetch(url, init);
+      if (
+        attempt < maxRetries &&
+        !signal?.aborted &&
+        (resp.status === 502 || resp.status === 503 || resp.status === 504)
+      ) {
+        await resp.body?.cancel().catch(() => {});
+        await sleep(300 * (attempt + 1), signal);
+        continue;
+      }
+      return resp;
+    } catch (err) {
+      if (attempt < maxRetries && !signal?.aborted && isRetryableTransientError(err)) {
+        await sleep(300 * (attempt + 1), signal);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 export async function getWebSession(origin, cookieHeader, signal, upstreamFetch = globalThis.fetch) {
-  const resp = await upstreamFetch(`${origin}/api/auth/get-session?disableCookieCache=true`, {
-    method: "GET",
-    headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
-    redirect: "manual",
+  const resp = await fetchWithTransientRetry(
+    `${origin}/api/auth/get-session?disableCookieCache=true`,
+    {
+      method: "GET",
+      headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
+      redirect: "manual",
+      signal,
+    },
+    upstreamFetch,
     signal,
-  });
+  );
 
   if (resp.status === 401 || isSignInRedirect(resp)) {
+    await resp.body?.cancel().catch(() => {});
     throw makeWebHttpError(
       401,
       "Pascal Web session expired or invalid. Copy a fresh Cookie from https://editor.pascal.app/.",
@@ -401,14 +438,20 @@ export async function getWebCredits(
   if (projectId) params.set("projectId", projectId);
   if (organizationId) params.set("organizationId", organizationId);
   const qs = params.toString();
-  const resp = await upstreamFetch(`${origin}/api/credits${qs ? `?${qs}` : ""}`, {
-    method: "GET",
-    headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
-    redirect: "manual",
+  const resp = await fetchWithTransientRetry(
+    `${origin}/api/credits${qs ? `?${qs}` : ""}`,
+    {
+      method: "GET",
+      headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
+      redirect: "manual",
+      signal,
+    },
+    upstreamFetch,
     signal,
-  });
+  );
 
   if (resp.status === 401 || isSignInRedirect(resp)) {
+    await resp.body?.cancel().catch(() => {});
     throw makeWebHttpError(401, "Pascal Web session expired (HTTP 401 on /api/credits).", "session_expired");
   }
   if (!resp.ok) {
@@ -430,16 +473,24 @@ export async function listWebProjects(origin, cookieHeader, signal, upstreamFetc
 
   for (let page = 0; page < 10; page++) {
     const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-    const resp = await upstreamFetch(`${origin}/api/projects${qs}`, {
-      method: "GET",
-      headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
-      redirect: "manual",
+    const resp = await fetchWithTransientRetry(
+      `${origin}/api/projects${qs}`,
+      {
+        method: "GET",
+        headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
+        redirect: "manual",
+        signal,
+      },
+      upstreamFetch,
       signal,
-    });
+      page === 0 ? 1 : 0,
+    );
     if (resp.status === 401 || isSignInRedirect(resp)) {
+      await resp.body?.cancel().catch(() => {});
       throw makeWebHttpError(401, "Pascal Web session expired (HTTP 401 on /api/projects).", "session_expired");
     }
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
       break;
     }
     const data = await resp.json().catch(() => null);
@@ -466,13 +517,19 @@ export async function listWebProjects(origin, cookieHeader, signal, upstreamFetc
   }
 
   // Fallback to /api/scenes
-  const sceneResp = await upstreamFetch(`${origin}/api/scenes?limit=200`, {
-    method: "GET",
-    headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
-    redirect: "manual",
+  const sceneResp = await fetchWithTransientRetry(
+    `${origin}/api/scenes?limit=200`,
+    {
+      method: "GET",
+      headers: makeWebHeaders(origin, cookieHeader, { Accept: "application/json" }),
+      redirect: "manual",
+      signal,
+    },
+    upstreamFetch,
     signal,
-  });
+  );
   if (sceneResp.status === 401 || isSignInRedirect(sceneResp)) {
+    await sceneResp.body?.cancel().catch(() => {});
     throw makeWebHttpError(401, "Pascal Web session expired (HTTP 401 on /api/scenes).", "session_expired");
   }
   if (!sceneResp.ok) {
@@ -524,9 +581,14 @@ export async function uploadWebChatAttachment(
         type: uploadType,
         source: "ai_chat",
       }),
+      redirect: "manual",
       signal,
     },
   );
+  if (prepResp.status === 401 || isSignInRedirect(prepResp)) {
+    await prepResp.body?.cancel().catch(() => {});
+    throw makeWebHttpError(401, "Pascal Web session expired during attachment upload.", "session_expired");
+  }
   if (!prepResp.ok) {
     const errText = await prepResp.text().catch(() => "");
     throw makeWebHttpError(
@@ -552,6 +614,7 @@ export async function uploadWebChatAttachment(
       `Upload attachment bytes failed (HTTP ${putResp.status}): ${errText.slice(0, 200)}`,
     );
   }
+  await putResp.body?.cancel().catch(() => {});
 
   const regResp = await upstreamFetch(
     `${origin}/api/projects/${encodeURIComponent(projectId)}/files/uploads`,
@@ -570,9 +633,14 @@ export async function uploadWebChatAttachment(
         type: uploadType,
         source: "ai_chat",
       }),
+      redirect: "manual",
       signal,
     },
   );
+  if (regResp.status === 401 || isSignInRedirect(regResp)) {
+    await regResp.body?.cancel().catch(() => {});
+    throw makeWebHttpError(401, "Pascal Web session expired registering attachment upload.", "session_expired");
+  }
   if (!regResp.ok) {
     const errText = await regResp.text().catch(() => "");
     throw makeWebHttpError(
@@ -620,7 +688,10 @@ export async function stopWorkflowRun(
         ...(segmentId ? { segmentId } : {}),
         threadId,
       }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
     });
+    await resp.body?.cancel().catch(() => {});
     log?.("info", "Stopped in-flight Pascal Web workflow", {
       projectId,
       threadId,
@@ -873,11 +944,13 @@ export class PascalWebRuntimeState {
       const rawBuf = Buffer.from(await resp.arrayBuffer().catch(() => new ArrayBuffer(0)));
       const rawText = rawBuf.toString("utf8");
       const ct = String(resp.headers?.get?.("content-type") || "").toLowerCase();
+      const looksMissingProjectBody = /project\s+not\s+found|project_not_found/i.test(rawText);
       const looksStaleAction =
-        resp.status === 404 ||
-        resp.status === 405 ||
-        /failed to find server action|server action.*not found|invalid server action/i.test(rawText) ||
-        (resp.ok && ct.includes("text/html"));
+        !looksMissingProjectBody &&
+        (resp.status === 404 ||
+          resp.status === 405 ||
+          /failed to find server action|server action.*not found|invalid server action/i.test(rawText) ||
+          (resp.ok && ct.includes("text/html")));
 
       if (looksStaleAction) {
         const err = makeWebHttpError(resp.status || 404, `Stale Server Action ${actionName}`, "stale_server_action");
@@ -937,7 +1010,9 @@ export class PascalWebRuntimeState {
       const prevDeploy = before.deploymentId || "";
       const shouldTryDiscover =
         Boolean(err?.isStaleAction) ||
-        /failed to find server action|action.*not found/i.test(err?.message || "") ||
+        /failed to find server action|invalid server action|server action(?:\s+\S+)?\s+not found/i.test(
+          err?.message || "",
+        ) ||
         (before.discoveredAt === 0 && (err?.httpStatus === 500 || err?.pascalCode === "rsc_action_error"));
 
       if (shouldTryDiscover && err?.httpStatus !== 401) {
@@ -1187,6 +1262,42 @@ export class PascalWebRuntimeState {
     if (!cacheKey) return;
     this.sessionProjectCache.delete(cacheKey);
     this.ledger?.deleteSessionProject?.(cacheKey);
+  }
+
+  invalidateCachedProject(origin, cookieHash, projectId) {
+    if (!projectId) return;
+    const acctKey = `${origin}|${cookieHash}`;
+    const acct = this.accountCache.get(acctKey);
+    if (acct?.projectId === projectId) {
+      this.accountCache.delete(acctKey);
+    }
+    for (const [k, v] of [...this.sessionProjectCache.entries()]) {
+      if (v?.projectId === projectId) {
+        this.deleteCachedSessionProject(k);
+      }
+    }
+    for (const [k, v] of [...this.threadCache.entries()]) {
+      if (v?.projectId === projectId) {
+        this.deleteCachedThread(k);
+      }
+    }
+  }
+
+  getRecentProjectIds(origin, cookieHash, limit = 5) {
+    const prefix = `${origin}|${cookieHash}|`;
+    const entries = [];
+    for (const [k, v] of this.sessionProjectCache.entries()) {
+      if (k.startsWith(prefix) && v?.projectId) {
+        entries.push({ projectId: v.projectId, ts: v.updatedAt || v.createdAt || 0 });
+      }
+    }
+    entries.sort((a, b) => b.ts - a.ts);
+    const out = [];
+    for (const e of entries) {
+      if (!out.includes(e.projectId)) out.push(e.projectId);
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 
   async resolveProjectId({

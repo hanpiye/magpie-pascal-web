@@ -275,14 +275,41 @@ async function consumeWorkflowSse({
       const trimmed = pendingText.trimStart();
       if (!trimmed) return;
       const lowerTrimmed = trimmed.toLowerCase();
-      if (lowerTrimmed.startsWith("{") || lowerTrimmed.startsWith("```") || lowerTrimmed.startsWith("<tool_call")) {
+      if (lowerTrimmed.startsWith("{") || lowerTrimmed.startsWith("<tool_call")) {
         textStreamMode = "buffering_structured";
         return;
       }
-      if ("<tool_call>".startsWith(lowerTrimmed) || "```".startsWith(lowerTrimmed)) {
+      // For fenced code blocks, only buffer if it could be a ```json or bare ```\n{ tool decision.
+      // Normal code fences like ```rust / ```ts / ```bash stream live immediately!
+      if (lowerTrimmed.startsWith("```")) {
+        const nl = lowerTrimmed.indexOf("\n");
+        if (nl === -1) {
+          if (lowerTrimmed.length <= 8 && "```json".startsWith(lowerTrimmed)) {
+            return;
+          }
+          // Non-json fence language header (e.g. ```python, ```rust, ```typescript) -> stream live!
+          textStreamMode = "streaming_text";
+        } else {
+          const lang = lowerTrimmed.slice(3, nl).trim();
+          const afterFence = lowerTrimmed.slice(nl + 1).trimStart();
+          if (lang === "json") {
+            textStreamMode = "buffering_structured";
+            return;
+          }
+          if (!lang) {
+            if (!afterFence) return;
+            if (afterFence.startsWith("{")) {
+              textStreamMode = "buffering_structured";
+              return;
+            }
+          }
+          textStreamMode = "streaming_text";
+        }
+      } else if ("<tool_call>".startsWith(lowerTrimmed) || "```".startsWith(lowerTrimmed)) {
         return;
+      } else {
+        textStreamMode = "streaming_text";
       }
-      textStreamMode = "streaming_text";
     }
 
     if (textStreamMode === "streaming_text") {
@@ -352,6 +379,10 @@ async function consumeWorkflowSse({
       if (delta) {
         if (allowLiveStream && deferLiveUntilConfirmed && !liveUnlocked) {
           liveUnlocked = true;
+          // Flush any earlier text-delta buffered before reasoning arrived so zero prose is lost
+          if (streamedText && emit) {
+            handleLiveTextDelta(streamedText);
+          }
         }
         streamedThinking += delta;
         if (liveUnlocked && includeThinking && emit) {
@@ -733,12 +764,12 @@ async function handleWebWorkflowTurn({
       status === 403 ? { "x-magpie-sign-in": "kept" } : {},
     );
   }
-  const projectId = projectInfo.projectId;
-  const projectJustCreated = Boolean(projectInfo.created);
+  let projectId = projectInfo.projectId;
+  let projectJustCreated = Boolean(projectInfo.created);
 
   const isPrivate = Boolean(settings.privateThreads);
-  const threadKey = `${origin}|${cookieHash}|${projectId}|${target.modelKey}|${toolsHash}|${isPrivate ? "priv" : "std"}|${sessionKey}`;
-  const fallbackThreadKey = `${origin}|${cookieHash}|${projectId}|${target.modelKey}|${toolsHash}|${isPrivate ? "priv" : "std"}|${firstMsgFp}`;
+  let threadKey = `${origin}|${cookieHash}|${projectId}|${target.modelKey}|${toolsHash}|${isPrivate ? "priv" : "std"}|${sessionKey}`;
+  let fallbackThreadKey = `${origin}|${cookieHash}|${projectId}|${target.modelKey}|${toolsHash}|${isPrivate ? "priv" : "std"}|${firstMsgFp}`;
 
   const computePrefixHash = (count) => {
     const sample = chatMsgs
@@ -851,19 +882,24 @@ async function handleWebWorkflowTurn({
     return anthropicErrorResponse(499, "api_error", "Request cancelled.");
   }
 
+  let cachedUploadedAttachments = null;
+
   async function launchOneTurn({
     threadId,
     startIdx,
     newThread,
     extraHint = "",
     includeAttachments = true,
+    reuseUploadedAttachments = false,
     forceFreshThread = false,
     rawPassthrough = !hasTools || (!hasCodingIntent && !threadToolsInjected),
     injectToolCatalog = hasCodingIntent && (newThread || !threadToolsInjected),
     threadHasTools = threadToolsInjected,
   }) {
-    const uploadedAttachments = [];
-    if (includeAttachments && target.vision) {
+    let uploadedAttachments = [];
+    if (reuseUploadedAttachments && Array.isArray(cachedUploadedAttachments) && cachedUploadedAttachments.length > 0) {
+      uploadedAttachments = cachedUploadedAttachments;
+    } else if (includeAttachments && target.vision) {
       const rawAtts = extractUploadableAttachments(chatMsgs.slice(startIdx));
       for (const att of rawAtts) {
         try {
@@ -877,11 +913,15 @@ async function handleWebWorkflowTurn({
           );
           uploadedAttachments.push(uploaded);
         } catch (upErr) {
+          if (upErr?.httpStatus === 401) throw upErr;
           state.log("warn", "Failed uploading attachment for Pascal Web chat; continuing without it", {
             filename: att.filename,
             error: upErr.message,
           });
         }
+      }
+      if (uploadedAttachments.length > 0) {
+        cachedUploadedAttachments = uploadedAttachments;
       }
     }
 
@@ -1099,8 +1139,59 @@ async function handleWebWorkflowTurn({
         newThread: isNewThread,
       });
     } catch (firstErr) {
-      // If a stale persisted thread caused a 404/400/409, drop cache and retry cleanly on a fresh thread
-      if (
+      const looksMissingProject =
+        !projectInfo.isExplicitHeader &&
+        !projectJustCreated &&
+        !controller.signal.aborted &&
+        (firstErr?.httpStatus === 404 ||
+          firstErr?.httpStatus === 403 ||
+          /project.*not found|not found|access denied|forbidden/i.test(firstErr?.message || ""));
+
+      if (looksMissingProject) {
+        // Cached project may have been deleted on editor.pascal.app (or via cleanup-projects);
+        // evict stale cache, recreate/re-resolve a valid project, and retry seamlessly.
+        state.log("warn", "Cached Pascal Web project appears deleted or inaccessible; recreating project and retrying", {
+          oldProjectId: projectId,
+          status: firstErr?.httpStatus || null,
+          error: firstErr?.message || String(firstErr),
+        });
+        state.invalidateCachedProject(origin, cookieHash, projectId);
+        if (releaseProjectLock) {
+          const fn = releaseProjectLock;
+          releaseProjectLock = null;
+          fn();
+        }
+        const replacement = await state.resolveOrCreateConversationProject({
+          origin,
+          cookieHeader,
+          sessionKey: projectSessionKey,
+          projectName: buildConversationProjectName({ prefix: settings.projectNamePrefix }),
+          headers,
+          accountDefaults,
+          createNewPerConversation: Boolean(settings.projectPerConversation),
+          signal: controller.signal,
+          upstreamFetch,
+        });
+        projectInfo = replacement;
+        projectId = replacement.projectId;
+        projectJustCreated = Boolean(replacement.created);
+        taskTracker.projectId = projectId;
+        taskTracker.threadId = null;
+        threadKey = `${origin}|${cookieHash}|${projectId}|${target.modelKey}|${toolsHash}|${isPrivate ? "priv" : "std"}|${sessionKey}`;
+        fallbackThreadKey = `${origin}|${cookieHash}|${projectId}|${target.modelKey}|${toolsHash}|${isPrivate ? "priv" : "std"}|${firstMsgFp}`;
+        activeThreadId = null;
+        deltaStartIdx = 0;
+        isNewThread = true;
+        threadToolsInjected = false;
+        cachedUploadedAttachments = null;
+        releaseProjectLock = await state.acquireProjectLock(origin, cookieHash, projectId, controller.signal);
+        preOpened = await launchOneTurn({
+          threadId: null,
+          startIdx: 0,
+          newThread: true,
+        });
+      } else if (
+        // If a stale persisted thread caused a 404/400/409, drop cache and retry cleanly on a fresh thread
         !isNewThread &&
         (firstErr?.httpStatus === 404 || firstErr?.httpStatus === 400 || firstErr?.httpStatus === 409) &&
         !controller.signal.aborted
@@ -1119,6 +1210,7 @@ async function handleWebWorkflowTurn({
           threadId: null,
           startIdx: 0,
           newThread: true,
+          reuseUploadedAttachments: true,
         });
       } else {
         throw firstErr;
@@ -1249,6 +1341,7 @@ async function handleWebWorkflowTurn({
             startIdx: 0,
             newThread: true,
             includeAttachments: false,
+            reuseUploadedAttachments: true,
             forceFreshThread: true,
             rawPassthrough: retryOpts.rawPassthrough,
             injectToolCatalog: retryOpts.injectToolCatalog,
@@ -1343,6 +1436,7 @@ async function handleWebWorkflowTurn({
         startIdx: 0,
         newThread: true,
         includeAttachments: false,
+        reuseUploadedAttachments: true,
         forceFreshThread: true,
         rawPassthrough: useRawPassthrough,
         injectToolCatalog: nextInjectTools,
